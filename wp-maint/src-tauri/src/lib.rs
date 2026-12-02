@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use maintenance::{LogEvent, MailDraft, MaintenanceResult, ReportInfo, RunRecord};
-use run::Outcome;
+use maintenance::{CompletedRun, LogEvent, MailDraft, ReportInfo, RunRecord};
+use run::{Mode, Outcome};
 use sites::SiteInfo;
 use tauri::ipc::Channel;
 use tauri_plugin_notification::NotificationExt;
@@ -18,7 +18,9 @@ use tauri_plugin_notification::NotificationExt;
 // ─────────────────────────────────────────────
 
 pub struct AppState {
-    cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// One flag per Site and Mode, so a Dry run and a live run of the same
+    /// Site are cancelled apart.
+    cancel_flags: Mutex<HashMap<(String, Mode), Arc<AtomicBool>>>,
 }
 
 impl AppState {
@@ -65,7 +67,7 @@ fn test_connection(site: SiteInfo) -> Result<String, String> {
 }
 
 /// Run a Dry run of the site, streaming its log like a live run. It can be
-/// cancelled with `cancel_maintenance`.
+/// cancelled with `cancel_maintenance` in `dry-run` mode.
 #[tauri::command]
 async fn dry_run(
     site_id: String,
@@ -73,16 +75,10 @@ async fn dry_run(
     state: tauri::State<'_, AppState>,
 ) -> Result<Outcome, String> {
     let site = find_site(&site_id)?;
-    let cancel_flag = register_cancel_flag(&state, &site_id);
-
-    let outcome = tokio::task::spawn_blocking(move || {
+    run_cancellable(&state, &site_id, Mode::DryRun, move |cancel_flag| {
         maintenance::dry_run_sync(site, on_event, cancel_flag)
     })
-    .await;
-
-    // Removed even when the task itself failed, so the Site can run again.
-    state.cancel_flags.lock().unwrap().remove(&site_id);
-    outcome.map_err(|e| format!("Tâche interrompue : {:?}", e))
+    .await
 }
 
 fn find_site(site_id: &str) -> Result<SiteInfo, String> {
@@ -92,14 +88,23 @@ fn find_site(site_id: &str) -> Result<SiteInfo, String> {
         .ok_or_else(|| format!("Site '{}' introuvable.", site_id))
 }
 
-fn register_cancel_flag(state: &AppState, site_id: &str) -> Arc<AtomicBool> {
+/// Run `job` on a blocking thread with a cancel flag registered for
+/// `cancel_maintenance`. `Err` when the task dies.
+async fn run_cancellable<T: Send + 'static>(
+    state: &AppState,
+    site_id: &str,
+    mode: Mode,
+    job: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> Result<T, String> {
+    let key = (site_id.to_string(), mode);
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    state
-        .cancel_flags
-        .lock()
-        .unwrap()
-        .insert(site_id.to_string(), cancel_flag.clone());
-    cancel_flag
+    state.cancel_flags.lock().unwrap().insert(key.clone(), cancel_flag.clone());
+
+    let joined = tokio::task::spawn_blocking(move || job(cancel_flag)).await;
+
+    // Removed even when the task itself failed, so the Site can run again.
+    state.cancel_flags.lock().unwrap().remove(&key);
+    joined.map_err(|e| format!("Tâche interrompue : {:?}", e))
 }
 
 // ─────────────────────────────────────────────
@@ -112,20 +117,17 @@ async fn run_maintenance(
     on_event: Channel<LogEvent>,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<Outcome<MaintenanceResult>, String> {
+) -> Result<Outcome<CompletedRun>, String> {
     let site = find_site(&site_id)?;
     let site_name = site.name.clone();
-    let cancel_flag = register_cancel_flag(&state, &site_id);
+    let started = chrono::Local::now();
 
-    let outcome = tokio::task::spawn_blocking(move || {
-        maintenance::run_maintenance_sync(site, on_event, cancel_flag)
+    let outcome = run_cancellable(&state, &site_id, Mode::Live, move |cancel_flag| {
+        maintenance::run_maintenance_sync(site, started, on_event, cancel_flag)
     })
-    .await;
-
-    // Removed even when the task itself failed, so the Site can run again.
-    state.cancel_flags.lock().unwrap().remove(&site_id);
-    let outcome = outcome.map_err(|e| format!("Tâche interrompue : {:?}", e))?;
-    maintenance::record_run(&site_id, &outcome).ok();
+    .await
+    .and_then(|outcome| outcome);
+    maintenance::record_run(&site_id, started, &outcome);
     let outcome = outcome?;
 
     let (title, body) = outcome.notification(&site_name);
@@ -135,9 +137,13 @@ async fn run_maintenance(
 }
 
 #[tauri::command]
-fn cancel_maintenance(site_id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+fn cancel_maintenance(
+    site_id: String,
+    mode: Mode,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
     let map = state.cancel_flags.lock().unwrap();
-    if let Some(flag) = map.get(&site_id) {
+    if let Some(flag) = map.get(&(site_id.clone(), mode)) {
         flag.store(true, Ordering::Relaxed);
         Ok(())
     } else {

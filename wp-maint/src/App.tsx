@@ -11,8 +11,9 @@ import type {
   RunState,
   RunRecord,
   LogEvent,
-  MaintenanceResult,
+  CompletedRun,
   Outcome,
+  RunMode,
 } from "./types";
 import "./App.css";
 
@@ -50,34 +51,25 @@ function App() {
 
   /** Show how a run ended, from its Outcome alone. */
   function endRun(siteId: string, outcome: Outcome<unknown>) {
-    switch (outcome.kind) {
-      case "succeeded":
-        updateRun(siteId, {
-          status: outcome.warnings.length > 0 ? "warnings" : "succeeded",
-          warnings: outcome.warnings,
-        });
-        break;
-      case "failed":
-        updateRun(siteId, { status: "failed", failedStep: outcome.step });
-        break;
-      case "cancelled":
-        updateRun(siteId, { status: "cancelled" });
-        break;
-    }
+    updateRun(siteId, {
+      outcome: outcome.kind,
+      warnings: outcome.kind === "warnings" ? outcome.warnings : [],
+      failedStep: outcome.kind === "failed" ? outcome.step : null,
+    });
   }
 
   /** The command was rejected before any Step ran (unknown Site, no log file…). */
   function runNotStarted(siteId: string) {
-    updateRun(siteId, { status: "failed", failedStep: null });
+    updateRun(siteId, { outcome: "failed", failedStep: null });
   }
 
   /** Show a new run in the Execution screen and stream its log events into it. */
-  function startRun(siteId: string, siteName: string, mode: RunState["mode"]) {
+  function startRun(siteId: string, siteName: string, mode: RunMode) {
     const initialRun: RunState = {
       siteId,
       siteName,
       mode,
-      status: "running",
+      outcome: null,
       failedStep: null,
       warnings: [],
       logs: [],
@@ -120,9 +112,9 @@ function App() {
 
   async function handleRunMaintenance(siteId: string, siteName: string) {
     const onEvent = startRun(siteId, siteName, "maintenance");
-    let outcome: Outcome<MaintenanceResult>;
+    let outcome: Outcome<CompletedRun>;
     try {
-      outcome = await invoke<Outcome<MaintenanceResult>>("run_maintenance", {
+      outcome = await invoke<Outcome<CompletedRun>>("run_maintenance", {
         siteId,
         onEvent,
       });
@@ -133,26 +125,26 @@ function App() {
     }
     endRun(siteId, outcome);
     refreshRunHistory();
-    if (outcome.kind !== "succeeded") return;
-    const result = outcome.summary;
-    // Auto-navigate to the Report of a succeeded run
-    setLastReportPath(result.report_path);
-    setLastMailPath(result.mail_path);
+    if (outcome.kind !== "succeeded" && outcome.kind !== "warnings") return;
+    const completed = outcome.summary;
+    // Auto-navigate to the Report of a run that went through
+    setLastReportPath(completed.report_path);
+    setLastMailPath(completed.mail_path);
     setActiveView("report");
   }
 
-  async function handleCancelMaintenance(siteId: string) {
+  async function handleCancelMaintenance(siteId: string, mode: RunMode) {
     try {
-      await invoke("cancel_maintenance", { siteId });
+      await invoke("cancel_maintenance", { siteId, mode });
     } catch {
       // ignore — might already be done
     }
   }
 
-  const runningIdsIn = (mode: RunState["mode"]) =>
+  const runningIdsIn = (mode: RunMode) =>
     new Set(
       Object.values(runs)
-        .filter((r) => r.status === "running" && r.mode === mode)
+        .filter((r) => r.outcome === null && r.mode === mode)
         .map((r) => r.siteId)
     );
   const runningIds = runningIdsIn("maintenance");

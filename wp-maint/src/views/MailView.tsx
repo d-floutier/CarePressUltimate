@@ -32,7 +32,7 @@ export function MailView({ activeMailPath }: MailViewProps) {
     if (!activeMailPath) return;
     invoke<SiteInfo[]>("list_sites").then((allSites) => {
       for (const site of allSites) {
-        if (activeMailPath.includes(`_${site.id}_email.txt`)) {
+        if (activeMailPath.includes(`_${site.id}_mail.txt`)) {
           setSelectedSiteId(site.id);
           break;
         }

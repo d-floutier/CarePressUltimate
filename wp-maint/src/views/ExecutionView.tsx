@@ -1,13 +1,38 @@
 import { useEffect, useRef, useState } from "react";
-import type { RunState, LogLevel } from "../types";
+import type { RunState, RunMode, LogLevel, OutcomeKind } from "../types";
 import "./ExecutionView.css";
 
 interface ExecutionViewProps {
   runs: Record<string, RunState>;
   activeRunId: string | null;
   onSelectRun: (siteId: string) => void;
-  onCancelMaintenance: (siteId: string) => void;
+  onCancelMaintenance: (siteId: string, mode: RunMode) => void;
 }
+
+/** The banner each Outcome ends a run with, per mode. */
+const ENDING_BANNERS: Record<RunMode, Record<OutcomeKind, string>> = {
+  "dry-run": {
+    succeeded: "✓ Dry run terminé — aucune modification envoyée",
+    warnings:
+      "⚠ Dry run terminé avec des avertissements — aucune modification envoyée",
+    failed: "✗ Le dry run a échoué",
+    cancelled: "— Dry run annulé par l'utilisateur",
+  },
+  maintenance: {
+    succeeded: "✓ Maintenance terminée avec succès",
+    warnings: "⚠ Maintenance terminée avec des avertissements",
+    failed: "✗ La maintenance a échoué",
+    cancelled: "— Maintenance annulée par l'utilisateur",
+  },
+};
+
+/** The toolbar badge of each Outcome. */
+const OUTCOME_BADGES: Record<OutcomeKind, string> = {
+  succeeded: "✓ Succès",
+  warnings: "⚠ Succès avec avertissements",
+  failed: "✗ Échec",
+  cancelled: "— Annulée",
+};
 
 export function ExecutionView({
   runs,
@@ -31,6 +56,7 @@ export function ExecutionView({
   const currentRun =
     (activeRunId && runs[activeRunId]) || runList[runList.length - 1];
   const isDryRun = currentRun.mode === "dry-run";
+  const outcome = currentRun.outcome;
 
   return (
     <div className="execution-view">
@@ -50,7 +76,7 @@ export function ExecutionView({
                 .join(" ")}
               onClick={() => onSelectRun(run.siteId)}
             >
-              <StatusDot status={run.status} />
+              <OutcomeDot outcome={run.outcome} />
               <span className="exec-tab-name">{run.siteName}</span>
               {run.mode === "dry-run" && (
                 <span className="exec-tab-badge">DR</span>
@@ -70,27 +96,19 @@ export function ExecutionView({
           {isDryRun && (
             <span className="execution-badge dry-run-badge">DRY RUN</span>
           )}
-          {currentRun.status === "running" && (
+          {outcome === null ? (
             <button
               className="btn btn-cancel"
-              onClick={() => onCancelMaintenance(currentRun.siteId)}
+              onClick={() =>
+                onCancelMaintenance(currentRun.siteId, currentRun.mode)
+              }
             >
               Annuler
             </button>
-          )}
-          {currentRun.status === "succeeded" && (
-            <span className="execution-badge succeeded-badge">✓ Succès</span>
-          )}
-          {currentRun.status === "warnings" && (
-            <span className="execution-badge warnings-badge">
-              ⚠ Succès avec avertissements
+          ) : (
+            <span className={`execution-badge ${outcome}-badge`}>
+              {OUTCOME_BADGES[outcome]}
             </span>
-          )}
-          {currentRun.status === "failed" && (
-            <span className="execution-badge failed-badge">✗ Échec</span>
-          )}
-          {currentRun.status === "cancelled" && (
-            <span className="execution-badge cancelled-badge">— Annulée</span>
           )}
         </div>
       </div>
@@ -108,49 +126,30 @@ export function ExecutionView({
         <ProgressBar
           index={currentRun.stepIndex}
           total={currentRun.stepTotal}
-          status={currentRun.status}
+          outcome={outcome}
         />
       )}
 
-      {/* Result banners */}
-      {currentRun.status === "succeeded" && (
-        <div className="result-banner result-banner--succeeded">
-          {isDryRun
-            ? "✓ Dry run terminé — aucune modification envoyée"
-            : "✓ Maintenance terminée avec succès"}
-        </div>
-      )}
-      {currentRun.status === "warnings" && (
-        <div className="result-banner result-banner--warnings">
-          {isDryRun
-            ? "⚠ Dry run terminé avec des avertissements — aucune modification envoyée"
-            : "⚠ Maintenance terminée avec des avertissements"}
-          <ul className="result-banner-warnings">
-            {currentRun.warnings.map((warning, i) => (
-              <li key={i}>{warning}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {currentRun.status === "failed" && (
-        <div className="result-banner result-banner--failed">
-          {isDryRun ? "✗ Le dry run a échoué" : "✗ La maintenance a échoué"}
-          {currentRun.failedStep
-            ? ` à l'étape « ${currentRun.failedStep} »`
-            : " avant de démarrer"}
-          {" — consultez les logs ci-dessous"}
-        </div>
-      )}
-      {currentRun.status === "cancelled" && (
-        <div className="result-banner result-banner--cancelled">
-          {isDryRun
-            ? "— Dry run annulé par l'utilisateur"
-            : "— Maintenance annulée par l'utilisateur"}
+      {/* Ending banner */}
+      {outcome !== null && (
+        <div className={`result-banner result-banner--${outcome}`}>
+          {ENDING_BANNERS[currentRun.mode][outcome]}
+          {outcome === "warnings" && (
+            <ul className="result-banner-warnings">
+              {currentRun.warnings.map((warning, i) => (
+                <li key={i}>{warning}</li>
+              ))}
+            </ul>
+          )}
+          {outcome === "failed" &&
+            (currentRun.failedStep
+              ? ` à l'étape « ${currentRun.failedStep} »`
+              : " avant de démarrer") + " — consultez les logs ci-dessous"}
         </div>
       )}
 
       {/* Output pane */}
-      <LogPane logs={currentRun.logs} isRunning={currentRun.status === "running"} />
+      <LogPane logs={currentRun.logs} isRunning={outcome === null} />
     </div>
   );
 }
@@ -159,32 +158,29 @@ export function ExecutionView({
 // Sub-components
 // ─────────────────────────────────────────────
 
-function StatusDot({ status }: { status: RunState["status"] }) {
-  return <span className={`status-dot status-dot--${status}`} />;
+function OutcomeDot({ outcome }: { outcome: OutcomeKind | null }) {
+  return <span className={`outcome-dot outcome-dot--${outcome ?? "running"}`} />;
 }
 
 function ProgressBar({
   index,
   total,
-  status,
+  outcome,
 }: {
   index: number;
   total: number;
-  status: RunState["status"];
+  outcome: OutcomeKind | null;
 }) {
   const pct = total > 0 ? Math.round((index / total) * 100) : 0;
   const label = `Étape ${index} / ${total}`;
+  const fill =
+    outcome === null || outcome === "cancelled"
+      ? ""
+      : `progress-bar-fill--${outcome}`;
   return (
     <div className="progress-bar-wrap" title={label}>
       <div
-        className={[
-          "progress-bar-fill",
-          status === "succeeded" ? "progress-bar-fill--succeeded" : "",
-          status === "warnings" ? "progress-bar-fill--warnings" : "",
-          status === "failed" ? "progress-bar-fill--failed" : "",
-        ]
-          .filter(Boolean)
-          .join(" ")}
+        className={["progress-bar-fill", fill].filter(Boolean).join(" ")}
         style={{ width: `${pct}%` }}
       />
       <span className="progress-bar-label">{label}</span>

@@ -26,19 +26,15 @@ export interface LogEvent {
   step_total: number;
 }
 
-/** A run in progress, or the Outcome it ended with. */
-export type RunStatus =
-  | "running"
-  | "succeeded"
-  | "warnings"
-  | "failed"
-  | "cancelled";
+/** Mirrors `run::Mode` as the front names it. */
+export type RunMode = "dry-run" | "maintenance";
 
 export interface RunState {
   siteId: string;
   siteName: string;
-  mode: "dry-run" | "maintenance";
-  status: RunStatus;
+  mode: RunMode;
+  /** The Outcome the run ended with; null while it runs. */
+  outcome: OutcomeKind | null;
   /** The Step a failed run stopped at; null when it could not even start. */
   failedStep: string | null;
   warnings: string[];
@@ -52,8 +48,8 @@ export interface RunState {
 export interface RunSummary {
   wp_version_before: string;
   wp_version_after: string;
-  backup_status: string;
-  cache_status: string;
+  backup_status: ActionState | null;
+  cache_status: ActionState | null;
   plugin_failures: string[];
   theme_failures: string[];
   plugins_before_json: string;
@@ -66,17 +62,27 @@ export interface RunSummary {
   updates_done: string[];
 }
 
+/** Mirrors `run::ActionState`: what became of the Backup or the cache purge. */
+export type ActionState =
+  | "OK"
+  | "SKIPPED"
+  | "SKIPPED (plugin manquant)"
+  | "SKIPPED (dry run)"
+  | "FAILED";
+
 /** Mirrors `run::Outcome`: how a Maintenance run or a Dry run ended. */
 export type Outcome<S = RunSummary> =
-  | { kind: "succeeded"; summary: S; warnings: string[] }
+  | { kind: "succeeded"; summary: S }
+  | { kind: "warnings"; summary: S; warnings: string[] }
   | { kind: "failed"; step: string; reason: string; summary: RunSummary }
   | { kind: "cancelled"; step: string; summary: RunSummary };
 
-export interface MaintenanceResult {
+/** Mirrors `maintenance::CompletedRun`: a Maintenance run that went through. */
+export interface CompletedRun {
   site_id: string;
   timestamp: string;
-  backup_status: string;
-  cache_status: string;
+  backup_status: ActionState | null;
+  cache_status: ActionState | null;
   wp_version_before: string;
   wp_version_after: string;
   plugin_failures: string[];

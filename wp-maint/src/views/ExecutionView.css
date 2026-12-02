@@ -72,27 +72,27 @@
 }
 
 /* ── Status dot ── */
-.status-dot {
+.outcome-dot {
   display: inline-block;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
 }
-.status-dot--running {
+.outcome-dot--running {
   background: #1976d2;
   animation: pulse 1.2s ease-in-out infinite;
 }
-.status-dot--succeeded {
+.outcome-dot--succeeded {
   background: #2e7d32;
 }
-.status-dot--warnings {
+.outcome-dot--warnings {
   background: #f9a825;
 }
-.status-dot--failed {
+.outcome-dot--failed {
   background: #c62828;
 }
-.status-dot--cancelled {
+.outcome-dot--cancelled {
   background: #999;
 }
 

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::maintenance::LogLevel;
 use crate::sites::SiteInfo;
@@ -15,22 +15,99 @@ pub struct WpOutput {
     pub code: i32,
 }
 
+/// What became of a write subcommand.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Written {
+    /// The Site received it.
+    Sent(WpOutput),
+    /// Only recorded: the Site was not changed.
+    Recorded,
+}
+
 /// The remote WordPress a Maintenance run works on.
 ///
-/// `wp` takes a WP-CLI subcommand without the leading `wp`
-/// (`"plugin list --format=json"`). The adapter owns everything around it:
-/// the WordPress path, the WP-CLI binary, `--allow-root`.
+/// Subcommands are WP-CLI ones without the leading `wp`
+/// (`"plugin list --format=json"`), split by whether they change the Site so
+/// a Dry run can refuse every write at this seam. The adapter owns everything
+/// around them: the WordPress path, the WP-CLI binary, `--allow-root`.
 pub trait RemoteWp {
     /// Open the connection and check the remote answers.
     fn connect(&mut self) -> Result<(), String>;
-    fn wp(&mut self, subcommand: &str) -> Result<WpOutput, String>;
+    /// A subcommand that only reads the Site.
+    fn read(&mut self, subcommand: &str) -> Result<WpOutput, String>;
+    /// A subcommand that changes the Site.
+    fn write(&mut self, subcommand: &str) -> Result<Written, String>;
 }
 
-/// Receives the progress of a Maintenance run: one `step` per Step, and the
-/// log lines inside it.
+/// The Dry run's adapter: reads reach the wrapped remote, writes are only
+/// recorded and never sent.
+pub struct ReadOnlyWp<'a> {
+    remote: &'a mut dyn RemoteWp,
+}
+
+impl<'a> ReadOnlyWp<'a> {
+    pub fn new(remote: &'a mut dyn RemoteWp) -> Self {
+        ReadOnlyWp { remote }
+    }
+}
+
+impl RemoteWp for ReadOnlyWp<'_> {
+    fn connect(&mut self) -> Result<(), String> {
+        self.remote.connect()
+    }
+
+    fn read(&mut self, subcommand: &str) -> Result<WpOutput, String> {
+        self.remote.read(subcommand)
+    }
+
+    fn write(&mut self, _subcommand: &str) -> Result<Written, String> {
+        Ok(Written::Recorded)
+    }
+}
+
+/// Receives the progress of a Maintenance run: one `step` per Step, the log
+/// lines inside it, and the BEFORE/AFTER snapshots as they are collected.
 pub trait RunObserver {
     fn step(&mut self, label: &str);
     fn log(&mut self, level: LogLevel, message: &str);
+    /// A `plugins_before`, `themes_before`, `plugins_after` or `themes_after`
+    /// list as WP-CLI printed it.
+    fn snapshot(&mut self, _name: &str, _json: &str) {}
+}
+
+/// What became of a Step that runs a plugin's command (the Backup, the cache
+/// purge). Serialized as the text the Report shows.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub enum ActionState {
+    #[serde(rename = "OK")]
+    Done,
+    #[serde(rename = "SKIPPED")]
+    Disabled,
+    #[serde(rename = "SKIPPED (plugin manquant)")]
+    PluginMissing,
+    #[serde(rename = "SKIPPED (dry run)")]
+    Recorded,
+    #[serde(rename = "FAILED")]
+    Failed,
+}
+
+impl ActionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            ActionState::Done => "OK",
+            ActionState::Disabled => "SKIPPED",
+            ActionState::PluginMissing => "SKIPPED (plugin manquant)",
+            ActionState::Recorded => "SKIPPED (dry run)",
+            ActionState::Failed => "FAILED",
+        }
+    }
+
+    pub fn is_skipped(self) -> bool {
+        matches!(
+            self,
+            ActionState::Disabled | ActionState::PluginMissing | ActionState::Recorded
+        )
+    }
 }
 
 /// What the remote Steps found and did, for the Report and the Mail draft.
@@ -38,8 +115,10 @@ pub trait RunObserver {
 pub struct RunSummary {
     pub wp_version_before: String,
     pub wp_version_after: String,
-    pub backup_status: String,
-    pub cache_status: String,
+    /// `None` until the Backup Step has run.
+    pub backup_status: Option<ActionState>,
+    /// `None` until the cache purge Step has run.
+    pub cache_status: Option<ActionState>,
     pub plugin_failures: Vec<String>,
     pub theme_failures: Vec<String>,
     pub plugins_before_json: String,
@@ -53,17 +132,20 @@ pub struct RunSummary {
     pub updates_done: Vec<String>,
 }
 
-/// How a Maintenance run or a Dry run ended, sent as is across the Tauri seam
-/// (`kind`: `succeeded`, `failed` or `cancelled`). `S` is what a succeeded
-/// run hands over: the `RunSummary` here, the Report and Mail draft paths
-/// once `maintenance.rs` has written them.
+/// How a Maintenance run or a Dry run ended: one of the four Outcomes of
+/// GLOSSARY.md, sent as is across the Tauri seam (`kind`: `succeeded`,
+/// `warnings`, `failed` or `cancelled`). `S` is what a run that went through
+/// hands over: the `RunSummary` here, the Report and Mail draft paths once
+/// `maintenance.rs` has written them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Outcome<S = RunSummary> {
-    /// The run went through. Each Warning is a non-blocking problem: a plugin
-    /// or theme left un-updated, a missing backup or cache plugin, a failed
-    /// cache purge.
-    Succeeded { summary: S, warnings: Vec<String> },
+    /// The run went through without a Warning.
+    Succeeded { summary: S },
+    /// The run went through with non-blocking problems: a plugin or theme
+    /// left un-updated, a failed core or translation update, a missing backup
+    /// or cache plugin, a failed cache purge.
+    Warnings { summary: S, warnings: Vec<String> },
     /// The run stopped at `step` because of `reason`. `summary` holds what
     /// the Steps before it collected.
     Failed {
@@ -76,15 +158,47 @@ pub enum Outcome<S = RunSummary> {
     Cancelled { step: String, summary: RunSummary },
 }
 
+/// The four Outcomes without their details, as the run history stores them.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum OutcomeKind {
+    Succeeded,
+    Warnings,
+    Failed,
+    Cancelled,
+}
+
+/// What a cancelled run gives as its reason, in the Report.
+pub const CANCELLED_BY_USER: &str = "Annulée par l'utilisateur";
+
 impl<S> Outcome<S> {
+    /// The Outcome of a run that went through: the one place deciding
+    /// between `succeeded` and `warnings`.
+    pub fn went_through(summary: S, warnings: Vec<String>) -> Self {
+        if warnings.is_empty() {
+            Outcome::Succeeded { summary }
+        } else {
+            Outcome::Warnings { summary, warnings }
+        }
+    }
+
+    pub fn kind(&self) -> OutcomeKind {
+        match self {
+            Outcome::Succeeded { .. } => OutcomeKind::Succeeded,
+            Outcome::Warnings { .. } => OutcomeKind::Warnings,
+            Outcome::Failed { .. } => OutcomeKind::Failed,
+            Outcome::Cancelled { .. } => OutcomeKind::Cancelled,
+        }
+    }
+
     /// Title and body of the macOS notification for this Outcome.
     pub fn notification(&self, site_name: &str) -> (String, String) {
         let (title, body) = match self {
-            Outcome::Succeeded { warnings, .. } if warnings.is_empty() => (
+            Outcome::Succeeded { .. } => (
                 "Succès".to_string(),
                 format!("Maintenance de {} terminée avec succès.", site_name),
             ),
-            Outcome::Succeeded { warnings, .. } => (
+            Outcome::Warnings { warnings, .. } => (
                 "Succès avec avertissements".to_string(),
                 format!(
                     "Maintenance de {} terminée avec {} avertissement(s).",
@@ -117,10 +231,13 @@ impl From<String> for Stop {
     }
 }
 
-/// Whether a run changes the Site (`Live`) or only reads it (`DryRun`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Whether a run changes the Site (`Live`) or only reads it (`DryRun`). The
+/// front names them `maintenance` and `dry-run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 pub enum Mode {
+    #[serde(rename = "maintenance")]
     Live,
+    #[serde(rename = "dry-run")]
     DryRun,
 }
 
@@ -234,7 +351,7 @@ pub fn execute(
     run(Mode::Live, site, remote, observer, cancel)
 }
 
-/// Run the plan's Steps up to the cache purge without changing the Site: read
+/// Run the plan's Steps up to the cache purge through a `ReadOnlyWp`: read
 /// subcommands really run, write subcommands are only logged as « serait
 /// exécutée ». Fails and can be cancelled like a live run.
 pub fn dry_run(
@@ -243,7 +360,8 @@ pub fn dry_run(
     observer: &mut dyn RunObserver,
     cancel: &AtomicBool,
 ) -> Outcome {
-    run(Mode::DryRun, site, remote, observer, cancel)
+    let mut read_only = ReadOnlyWp::new(remote);
+    run(Mode::DryRun, site, &mut read_only, observer, cancel)
 }
 
 fn run(
@@ -269,10 +387,7 @@ fn run(
     });
     let step = run.current.label().to_string();
     match walked {
-        Ok(()) => Outcome::Succeeded {
-            summary: run.summary,
-            warnings: run.warnings,
-        },
+        Ok(()) => Outcome::went_through(run.summary, run.warnings),
         Err(Stop::Failed(reason)) => Outcome::Failed {
             step,
             reason,
@@ -298,18 +413,33 @@ struct Run<'a> {
 }
 
 /// A Step that runs a plugin's command only when the Site enables it and the
-/// plugin is installed. Returns `SKIPPED`, `SKIPPED (plugin manquant)`,
-/// `SKIPPED (dry run)` or `OK`, or the failure message, which the caller logs
-/// and decides whether it is fatal.
+/// plugin is installed. Gives the `ActionState` of the Step, or the failure
+/// message, which the caller logs and decides whether it is fatal.
 struct OptionalAction {
     enabled: bool,
     plugin: &'static str,
     subcommand: &'static str,
     disabled: &'static str,
     missing: &'static str,
-    starting: &'static str,
     done: &'static str,
     failed: &'static str,
+}
+
+/// What a WordPress state Step (BEFORE or AFTER) reads.
+struct WpState {
+    wp_version: String,
+    plugins_json: String,
+    themes_json: String,
+}
+
+/// What follows a failed update.
+#[derive(Clone, Copy)]
+enum IfFailed {
+    /// Only logged: the failure detection Step turns what stays un-updated
+    /// into a Warning.
+    Detected,
+    /// Nothing detects it later: it is a Warning now.
+    Warn,
 }
 
 impl Run<'_> {
@@ -342,11 +472,10 @@ impl Run<'_> {
             Step::CheckSsh => self.connect(),
             Step::CheckWordPress => self.check_wordpress(),
             Step::CollectBefore => {
-                self.summary.wp_version_before = self.read("core version")?;
-                self.summary.plugins_before_json = self.read("plugin list --format=json")?;
-                self.summary.themes_before_json = self.read("theme list --format=json")?;
-                let msg = format!("État BEFORE collecté — WP {}", self.summary.wp_version_before);
-                self.observer.log(LogLevel::Success, &msg);
+                let state = self.collect("BEFORE")?;
+                self.summary.wp_version_before = state.wp_version;
+                self.summary.plugins_before_json = state.plugins_json;
+                self.summary.themes_before_json = state.themes_json;
                 Ok(())
             }
             Step::Backup => {
@@ -356,29 +485,33 @@ impl Run<'_> {
                     subcommand: "updraftplus backup",
                     disabled: "Sauvegarde désactivée pour ce site",
                     missing: "UpdraftPlus non installé, sauvegarde ignorée",
-                    starting: "Lancement de la sauvegarde UpdraftPlus…",
                     done: "Sauvegarde terminée avec succès",
                     failed: "Sauvegarde échouée",
                 });
                 self.summary.backup_status = match backup {
-                    Ok(status) => status.into(),
+                    Ok(state) => Some(state),
                     // Updating a Site without a fresh Backup risks an unrecoverable Site.
                     Err(failure) => {
+                        self.summary.backup_status = Some(ActionState::Failed);
                         self.observer.log(LogLevel::Error, &failure);
                         return Err(Stop::Failed(failure));
                     }
                 };
                 Ok(())
             }
-            Step::UpdateCore => Ok(self.update(step.label(), "core update")),
+            Step::UpdateCore => Ok(self.update(step.label(), "core update", IfFailed::Warn)),
             Step::UpdatePlugins => self.update_plugins(),
-            Step::UpdateThemes => Ok(self.update(step.label(), "theme update --all")),
-            Step::UpdateCoreTranslations => Ok(self.update(step.label(), "language core update")),
+            Step::UpdateThemes => {
+                Ok(self.update(step.label(), "theme update --all", IfFailed::Detected))
+            }
+            Step::UpdateCoreTranslations => {
+                Ok(self.update(step.label(), "language core update", IfFailed::Warn))
+            }
             Step::UpdatePluginTranslations => {
-                Ok(self.update(step.label(), "language plugin update --all"))
+                Ok(self.update(step.label(), "language plugin update --all", IfFailed::Warn))
             }
             Step::UpdateThemeTranslations => {
-                Ok(self.update(step.label(), "language theme update --all"))
+                Ok(self.update(step.label(), "language theme update --all", IfFailed::Warn))
             }
             Step::DetectFailures => {
                 self.detect_failures();
@@ -391,39 +524,26 @@ impl Run<'_> {
                     subcommand: "rocket clean --confirm",
                     disabled: "Purge du cache désactivée pour ce site",
                     missing: "WP Rocket non installé, purge ignorée",
-                    starting: "Purge du cache WP Rocket…",
                     done: "Cache purgé avec succès",
                     failed: "Purge échouée",
                 });
-                self.summary.cache_status = match cache {
-                    Ok(status) => status.into(),
+                self.summary.cache_status = Some(match cache {
+                    Ok(state) => state,
                     Err(failure) => {
                         self.warn(&failure);
-                        "FAILED".into()
+                        ActionState::Failed
                     }
-                };
+                });
                 Ok(())
             }
             Step::CollectAfter => {
-                self.summary.wp_version_after = self.read("core version")?;
-                self.summary.plugins_after_json = self.read("plugin list --format=json")?;
-                self.summary.themes_after_json = self.read("theme list --format=json")?;
-                let msg = format!("État AFTER collecté — WP {}", self.summary.wp_version_after);
-                self.observer.log(LogLevel::Success, &msg);
+                let state = self.collect("AFTER")?;
+                self.summary.wp_version_after = state.wp_version;
+                self.summary.plugins_after_json = state.plugins_json;
+                self.summary.themes_after_json = state.themes_json;
                 Ok(())
             }
         }
-    }
-
-    /// Whether a write subcommand may be sent. In a Dry run it is only logged.
-    fn may_write(&mut self, subcommand: &str) -> bool {
-        debug_assert_eq!(self.current.access(), Access::Write, "write in a read Step");
-        if self.mode == Mode::DryRun {
-            let msg = format!("⏭ serait exécutée : `{}`", subcommand);
-            self.observer.log(LogLevel::Info, &msg);
-            return false;
-        }
-        true
     }
 
     fn connect(&mut self) -> Result<(), Stop> {
@@ -439,7 +559,7 @@ impl Run<'_> {
     }
 
     fn check_wordpress(&mut self) -> Result<(), Stop> {
-        let out = match self.remote.wp("core version") {
+        let out = match self.remote.read("core version") {
             Ok(out) => out,
             Err(e) => {
                 self.observer.log(LogLevel::Error, &format!("Erreur WP-CLI : {}", e));
@@ -457,38 +577,59 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A read the run cannot do without: its failure stops the run.
-    fn read(&mut self, subcommand: &str) -> Result<String, String> {
-        let out = self.remote.wp(subcommand)?;
-        Ok(if subcommand == "core version" {
-            last_line(&out.stdout, "").to_string()
-        } else {
-            out.stdout.trim().to_string()
-        })
+    /// Read the WordPress state at `moment` (`BEFORE` or `AFTER`) and hand
+    /// its plugin and theme lists to the observer. Its failure stops the run.
+    fn collect(&mut self, moment: &str) -> Result<WpState, Stop> {
+        let state = WpState {
+            wp_version: last_line(&self.read("core version")?, "").to_string(),
+            plugins_json: self.read("plugin list --format=json")?,
+            themes_json: self.read("theme list --format=json")?,
+        };
+        let suffix = moment.to_lowercase();
+        self.observer.snapshot(&format!("plugins_{suffix}"), &state.plugins_json);
+        self.observer.snapshot(&format!("themes_{suffix}"), &state.themes_json);
+        let msg = format!("État {} collecté — WP {}", moment, state.wp_version);
+        self.observer.log(LogLevel::Success, &msg);
+        Ok(state)
     }
 
-    /// An update whose failure is logged, and the run goes on. What stays
-    /// un-updated becomes a Warning at the failure detection Step.
-    fn update(&mut self, label: &str, subcommand: &str) {
-        if self.may_write(subcommand) {
-            self.send_update(label, subcommand);
+    /// A read the run cannot do without: its failure stops the run.
+    fn read(&mut self, subcommand: &str) -> Result<String, String> {
+        Ok(self.remote.read(subcommand)?.stdout.trim().to_string())
+    }
+
+    /// Send a write subcommand. `None` when the remote only recorded it, as
+    /// in a Dry run.
+    fn write(&mut self, subcommand: &str) -> Result<Option<WpOutput>, String> {
+        debug_assert_eq!(self.current.access(), Access::Write, "write in a read Step");
+        match self.remote.write(subcommand)? {
+            Written::Sent(out) => Ok(Some(out)),
+            Written::Recorded => {
+                let msg = format!("⏭ serait exécutée : `{}`", subcommand);
+                self.observer.log(LogLevel::Info, &msg);
+                Ok(None)
+            }
         }
     }
 
-    fn send_update(&mut self, label: &str, subcommand: &str) {
-        match self.remote.wp(subcommand) {
-            Ok(WpOutput { stdout, code: 0 }) => {
+    /// An update whose failure does not stop the run.
+    fn update(&mut self, label: &str, subcommand: &str, if_failed: IfFailed) {
+        let failure = match self.write(subcommand) {
+            Ok(None) => return,
+            Ok(Some(WpOutput { stdout, code: 0 })) => {
                 let msg = format!("{} — {}", label, last_line(&stdout, "OK"));
                 self.observer.log(LogLevel::Success, &msg);
                 self.summary.updates_done.push(msg);
+                return;
             }
-            Ok(WpOutput { stdout, code }) => {
-                let msg = format!("{} — code {} : {}", label, code, last_line(&stdout, "(pas de sortie)"));
-                self.observer.log(LogLevel::Warning, &msg);
+            Ok(Some(WpOutput { stdout, code })) => {
+                format!("{} — code {} : {}", label, code, last_line(&stdout, "(pas de sortie)"))
             }
-            Err(e) => {
-                self.observer.log(LogLevel::Warning, &format!("{} — erreur : {}", label, e));
-            }
+            Err(e) => format!("{} — erreur : {}", label, e),
+        };
+        match if_failed {
+            IfFailed::Detected => self.observer.log(LogLevel::Warning, &failure),
+            IfFailed::Warn => self.warn(&failure),
         }
     }
 
@@ -496,7 +637,7 @@ impl Run<'_> {
     /// the others. A cancel takes effect before the next plugin; plugins
     /// already updated stay updated.
     fn update_plugins(&mut self) -> Result<(), Stop> {
-        let plugins = match self.remote.wp("plugin list --update=available --field=name") {
+        let plugins = match self.remote.read("plugin list --update=available --field=name") {
             Ok(out) => names(&out.stdout),
             Err(e) => {
                 let msg = format!(
@@ -515,16 +656,17 @@ impl Run<'_> {
         }
         for plugin in plugins {
             self.check_cancel()?;
-            self.update(&format!("Plugin {}", plugin), &format!("plugin update {}", plugin));
+            let label = format!("Plugin {}", plugin);
+            self.update(&label, &format!("plugin update {}", plugin), IfFailed::Detected);
         }
         Ok(())
     }
 
     fn detect_failures(&mut self) {
-        if let Ok(out) = self.remote.wp("plugin list --update=available --field=name") {
+        if let Ok(out) = self.remote.read("plugin list --update=available --field=name") {
             self.summary.plugin_failures = names(&out.stdout);
         }
-        if let Ok(out) = self.remote.wp("theme list --update=available --field=name") {
+        if let Ok(out) = self.remote.read("theme list --update=available --field=name") {
             self.summary.theme_failures = names(&out.stdout);
         }
         let (plugins, themes) = (&self.summary.plugin_failures, &self.summary.theme_failures);
@@ -544,30 +686,27 @@ impl Run<'_> {
         }
     }
 
-    fn optional_plugin_action(&mut self, action: OptionalAction) -> Result<&'static str, String> {
+    fn optional_plugin_action(&mut self, action: OptionalAction) -> Result<ActionState, String> {
         if !action.enabled {
             self.observer.log(LogLevel::Info, action.disabled);
-            return Ok("SKIPPED");
+            return Ok(ActionState::Disabled);
         }
         let installed = self
             .remote
-            .wp(&format!("plugin is-installed {}", action.plugin))
+            .read(&format!("plugin is-installed {}", action.plugin))
             .map(|out| out.code == 0)
             .unwrap_or(false);
         if !installed {
             self.warn(action.missing);
-            return Ok("SKIPPED (plugin manquant)");
+            return Ok(ActionState::PluginMissing);
         }
-        if !self.may_write(action.subcommand) {
-            return Ok("SKIPPED (dry run)");
-        }
-        self.observer.log(LogLevel::Info, action.starting);
-        match self.remote.wp(action.subcommand) {
-            Ok(WpOutput { code: 0, .. }) => {
+        match self.write(action.subcommand) {
+            Ok(None) => Ok(ActionState::Recorded),
+            Ok(Some(WpOutput { code: 0, .. })) => {
                 self.observer.log(LogLevel::Success, action.done);
-                Ok("OK")
+                Ok(ActionState::Done)
             }
-            Ok(WpOutput { stdout, code }) => {
+            Ok(Some(WpOutput { stdout, code })) => {
                 Err(format!("{} (code {}) : {}", action.failed, code, stdout.trim()))
             }
             Err(e) => Err(format!("{} : {}", action.failed, e)),
@@ -630,7 +769,17 @@ pub(crate) mod fake {
             }
         }
 
-        fn wp(&mut self, subcommand: &str) -> Result<WpOutput, String> {
+        fn read(&mut self, subcommand: &str) -> Result<WpOutput, String> {
+            self.send(subcommand)
+        }
+
+        fn write(&mut self, subcommand: &str) -> Result<Written, String> {
+            self.send(subcommand).map(Written::Sent)
+        }
+    }
+
+    impl ScriptedWp {
+        fn send(&mut self, subcommand: &str) -> Result<WpOutput, String> {
             self.calls.push(subcommand.to_string());
             if self.connection_lost {
                 return Err("Connexion SSH perdue".into());
@@ -656,11 +805,19 @@ pub(crate) mod fake {
     pub(crate) struct RecordingObserver {
         pub(crate) steps: Vec<String>,
         pub(crate) logs: Vec<(LogLevel, String)>,
+        /// Sets the flag once this Step starts, as a user clicking Cancel
+        /// during it.
+        pub(crate) cancel_on_step: Option<(String, Arc<AtomicBool>)>,
     }
 
     impl RunObserver for RecordingObserver {
         fn step(&mut self, label: &str) {
             self.steps.push(label.to_string());
+            if let Some((trigger, cancel)) = &self.cancel_on_step {
+                if trigger == label {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
         }
         fn log(&mut self, level: LogLevel, message: &str) {
             self.logs.push((level, message.to_string()));
@@ -712,9 +869,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
+    /// The summary and Warnings of a run that went through.
     fn succeeded(outcome: Outcome) -> (RunSummary, Vec<String>) {
         match outcome {
-            Outcome::Succeeded { summary, warnings } => (summary, warnings),
+            Outcome::Succeeded { summary } => (summary, vec![]),
+            Outcome::Warnings { summary, warnings } => (summary, warnings),
             other => panic!("the run should succeed: {other:?}"),
         }
     }
@@ -765,8 +924,8 @@ mod tests {
             RunSummary {
                 wp_version_before: "6.4.0".into(),
                 wp_version_after: "6.5.0".into(),
-                backup_status: "OK".into(),
-                cache_status: "OK".into(),
+                backup_status: Some(ActionState::Done),
+                cache_status: Some(ActionState::Done),
                 plugin_failures: vec![],
                 theme_failures: vec![],
                 plugins_before_json: PLUGINS_BEFORE.into(),
@@ -809,14 +968,14 @@ mod tests {
         ));
 
         assert!(warnings.is_empty(), "a disabled Step is no Warning: {warnings:?}");
-        assert_eq!(summary.backup_status, "SKIPPED");
-        assert_eq!(summary.cache_status, "SKIPPED");
+        assert_eq!(summary.backup_status, Some(ActionState::Disabled));
+        assert_eq!(summary.cache_status, Some(ActionState::Disabled));
         assert!(!remote.calls.iter().any(|c| c == "updraftplus backup"));
         assert!(!remote.calls.iter().any(|c| c == "rocket clean --confirm"));
     }
 
     #[test]
-    fn plugin_still_outdated_after_updates_is_a_warning_of_a_succeeded_run() {
+    fn plugin_still_outdated_after_updates_is_a_warning_of_the_run() {
         let mut remote = ScriptedWp::default()
             .answer("plugin list --update=available --field=name", "akismet\n", 0)
             .answer("plugin update akismet", "Error: could not update", 1);
@@ -828,7 +987,7 @@ mod tests {
             &AtomicBool::new(false),
         );
 
-        let Outcome::Succeeded { summary, warnings } = outcome else {
+        let Outcome::Warnings { summary, warnings } = outcome else {
             panic!("an un-updated plugin does not fail the run: {outcome:?}");
         };
         assert_eq!(summary.plugin_failures, vec!["akismet".to_string()]);
@@ -908,7 +1067,7 @@ mod tests {
             succeeded(execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false)));
 
         assert_eq!(warnings, ["UpdraftPlus non installé, sauvegarde ignorée"]);
-        assert_eq!(summary.backup_status, "SKIPPED (plugin manquant)");
+        assert_eq!(summary.backup_status, Some(ActionState::PluginMissing));
         assert!(observer
             .logs
             .iter()
@@ -992,6 +1151,19 @@ mod tests {
     }
 
     #[test]
+    fn read_only_remote_sends_reads_and_never_writes() {
+        let mut remote = healthy_site();
+        let mut read_only = ReadOnlyWp::new(&mut remote);
+
+        let version = read_only.read("core version").unwrap();
+        let written = read_only.write("core update").unwrap();
+
+        assert_eq!(version.stdout, "6.4.0");
+        assert_eq!(written, Written::Recorded);
+        assert_eq!(remote.calls, ["core version"]);
+    }
+
+    #[test]
     fn dry_run_goes_through_the_live_plan_up_to_the_cache_purge() {
         let mut live = RecordingObserver::default();
         succeeded(execute(&site(true, true), &mut healthy_site(), &mut live, &AtomicBool::new(false)));
@@ -1020,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_cache_purge_is_a_warning_of_a_succeeded_run() {
+    fn failed_cache_purge_is_a_warning_of_the_run() {
         let mut remote = healthy_site().answer("rocket clean --confirm", "Error: locked", 1);
         remote.answers.get_mut("rocket clean --confirm").unwrap().pop_front();
 
@@ -1031,8 +1203,25 @@ mod tests {
             &AtomicBool::new(false),
         ));
 
-        assert_eq!(summary.cache_status, "FAILED");
+        assert_eq!(summary.cache_status, Some(ActionState::Failed));
         assert_eq!(warnings, ["Purge échouée (code 1) : Error: locked"]);
+    }
+
+    #[test]
+    fn failed_core_or_translation_update_is_a_warning_of_the_run() {
+        for update in ["core update", "language core update", "language plugin update --all"] {
+            let mut remote = healthy_site().answer(update, "Error: no space left", 1);
+
+            let (_, warnings) = succeeded(execute(
+                &site(true, true),
+                &mut remote,
+                &mut RecordingObserver::default(),
+                &AtomicBool::new(false),
+            ));
+
+            assert_eq!(warnings.len(), 1, "`{update}` failing is one Warning: {warnings:?}");
+            assert!(warnings[0].contains("code 1"), "says how it exited: {warnings:?}");
+        }
     }
 
     #[test]
@@ -1045,10 +1234,13 @@ mod tests {
         assert_eq!(json["kind"], "cancelled");
         assert_eq!(json["step"], "Mise à jour des plugins");
         assert_eq!(json["summary"]["updates_started"], false);
-        let succeeded = Outcome::Succeeded { summary: 1, warnings: vec!["w".into()] };
         assert_eq!(
-            serde_json::to_value(&succeeded).unwrap(),
-            serde_json::json!({ "kind": "succeeded", "summary": 1, "warnings": ["w"] })
+            serde_json::to_value(Outcome::went_through(1, vec![])).unwrap(),
+            serde_json::json!({ "kind": "succeeded", "summary": 1 })
+        );
+        assert_eq!(
+            serde_json::to_value(Outcome::went_through(1, vec!["w".into()])).unwrap(),
+            serde_json::json!({ "kind": "warnings", "summary": 1, "warnings": ["w"] })
         );
     }
 

@@ -4,7 +4,7 @@ use std::net::ToSocketAddrs;
 use std::net::TcpStream;
 use std::time::Duration;
 
-use crate::run::{RemoteWp, WpOutput};
+use crate::run::{RemoteWp, WpOutput, Written};
 use crate::sites::SiteInfo;
 
 /// Shell-quote a string using single quotes.
@@ -151,7 +151,17 @@ impl RemoteWp for SshWp {
         Ok(())
     }
 
-    fn wp(&mut self, subcommand: &str) -> Result<WpOutput, String> {
+    fn read(&mut self, subcommand: &str) -> Result<WpOutput, String> {
+        self.wp(subcommand)
+    }
+
+    fn write(&mut self, subcommand: &str) -> Result<Written, String> {
+        self.wp(subcommand).map(Written::Sent)
+    }
+}
+
+impl SshWp {
+    fn wp(&self, subcommand: &str) -> Result<WpOutput, String> {
         let sess = self
             .session
             .as_ref()

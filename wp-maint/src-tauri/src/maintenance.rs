@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use chrono::Local;
+use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
-use crate::run::{self, Mode, Outcome, RemoteWp, RunObserver, RunSummary};
+use crate::run::{
+    self, ActionState, Mode, Outcome, OutcomeKind, RemoteWp, RunObserver, RunSummary,
+    CANCELLED_BY_USER,
+};
 use crate::sites::{wp_maint_base_dir, SiteInfo};
 use crate::ssh::SshWp;
 
@@ -35,12 +38,14 @@ pub struct LogEvent {
     pub step_total: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct MaintenanceResult {
+/// What a Maintenance run that went through hands the front: its summary
+/// and where its log, Report and Mail draft are.
+#[derive(Debug, Serialize, Clone)]
+pub struct CompletedRun {
     pub site_id: String,
     pub timestamp: String,
-    pub backup_status: String,
-    pub cache_status: String,
+    pub backup_status: Option<ActionState>,
+    pub cache_status: Option<ActionState>,
     pub wp_version_before: String,
     pub wp_version_after: String,
     pub plugin_failures: Vec<String>,
@@ -79,28 +84,6 @@ impl From<StoredRunRecord> for RunRecord {
     }
 }
 
-/// The four Outcomes as the run history stores them.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum OutcomeKind {
-    Succeeded,
-    Warnings,
-    Failed,
-    Cancelled,
-}
-
-impl OutcomeKind {
-    /// A run that could not start (`Err`) counts as failed.
-    fn of<S>(outcome: &Result<Outcome<S>, String>) -> Self {
-        match outcome {
-            Ok(Outcome::Succeeded { warnings, .. }) if warnings.is_empty() => Self::Succeeded,
-            Ok(Outcome::Succeeded { .. }) => Self::Warnings,
-            Ok(Outcome::Failed { .. }) | Err(_) => Self::Failed,
-            Ok(Outcome::Cancelled { .. }) => Self::Cancelled,
-        }
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ReportInfo {
     pub site_id: String,
@@ -112,8 +95,8 @@ pub struct ReportInfo {
 // Run history persistence
 // ─────────────────────────────────────────────
 
-fn run_history_path() -> PathBuf {
-    wp_maint_base_dir().join("config").join("run_history.json")
+fn run_history_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("config").join("run_history.json")
 }
 
 fn save_run_record_at(
@@ -151,28 +134,41 @@ fn list_run_history_from(path: &std::path::Path) -> Result<HashMap<String, RunRe
         .map_err(|e| format!("Impossible de parser run_history.json : {}", e))
 }
 
-fn record_run_at<S>(
-    path: &std::path::Path,
-    site_id: &str,
-    outcome: &Result<Outcome<S>, String>,
-    timestamp: &str,
-) -> Result<(), String> {
-    let record = RunRecord {
-        timestamp: timestamp.to_string(),
-        outcome: OutcomeKind::of(outcome),
-    };
-    save_run_record_at(path, site_id, record)
+/// Record how a Maintenance run of `site_id` started at `started` ended. A run
+/// that could not start or whose task died (`Err`) counts as failed. Dry runs
+/// are never recorded.
+pub fn record_run<S>(site_id: &str, started: DateTime<Local>, outcome: &Result<Outcome<S>, String>) {
+    record_run_under(&wp_maint_base_dir(), site_id, started, outcome)
 }
 
-/// Record how a Maintenance run of `site_id` ended, stamped with the current
-/// time. Dry runs are never recorded.
-pub fn record_run<S>(site_id: &str, outcome: &Result<Outcome<S>, String>) -> Result<(), String> {
-    let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    record_run_at(&run_history_path(), site_id, outcome, &timestamp)
+/// A run history that cannot be written is logged as a Warning at the end of
+/// the run's log.
+fn record_run_under<S>(
+    base_dir: &Path,
+    site_id: &str,
+    started: DateTime<Local>,
+    outcome: &Result<Outcome<S>, String>,
+) {
+    let record = RunRecord {
+        timestamp: run_timestamp(started),
+        outcome: outcome.as_ref().map_or(OutcomeKind::Failed, Outcome::kind),
+    };
+    if let Err(e) = save_run_record_at(&run_history_path(base_dir), site_id, record) {
+        let files = RunFiles::new(&RunFolders::under(base_dir), site_id, started);
+        let line = log_line(&LogLevel::Warning, &format!("Historique non enregistré : {}", e));
+        let appended = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&files.log)
+            .and_then(|mut log| writeln!(log, "{}", line));
+        if appended.is_err() {
+            eprintln!("{}", line);
+        }
+    }
 }
 
 pub fn list_run_history() -> Result<HashMap<String, RunRecord>, String> {
-    list_run_history_from(&run_history_path())
+    list_run_history_from(&run_history_path(&wp_maint_base_dir()))
 }
 
 // ─────────────────────────────────────────────
@@ -266,22 +262,25 @@ pub fn list_mails(site_id: &str) -> Result<Vec<MailDraft>, String> {
     list_mails_in(&RunFolders::under(&wp_maint_base_dir()).mails, site_id)
 }
 
+/// How a Mail draft file name ends, after `{timestamp}_{site_id}`.
+const MAIL_DRAFT_SUFFIX: &str = "_mail.txt";
+/// The suffix of Mail drafts written before, by the app and by
+/// `bin/wp-maintenance.sh`: still listed.
+const OLD_MAIL_DRAFT_SUFFIX: &str = "_email.txt";
+
 fn list_mails_in(mail_dir: &Path, site_id: &str) -> Result<Vec<MailDraft>, String> {
     if !mail_dir.exists() {
         return Ok(Vec::new());
     }
 
-    let suffix = format!("_{}_email.txt", site_id);
+    let suffixes = [MAIL_DRAFT_SUFFIX, OLD_MAIL_DRAFT_SUFFIX].map(|s| format!("_{}{}", site_id, s));
     let mut mails: Vec<MailDraft> = fs::read_dir(mail_dir)
         .map_err(|e| format!("Impossible de lire le dossier mails : {}", e))?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            if !name.ends_with(&suffix) {
-                return None;
-            }
-            let ts = name.strip_suffix(&suffix)?.to_string();
-            parse_mail_file(&entry.path(), site_id, &ts)
+            let ts = suffixes.iter().find_map(|suffix| name.strip_suffix(suffix.as_str()))?;
+            parse_mail_file(&entry.path(), site_id, ts)
         })
         .collect();
 
@@ -467,13 +466,12 @@ fn generate_report_html(
         ),
     };
 
-    let cache_line_html = if !cache_status.starts_with("SKIPPED") {
-        format!(
+    let cache_line_html = match cache_status {
+        Some(cache) if !cache.is_skipped() => format!(
             r#"<p><span class="label">Purge du cache :</span> {}</p>"#,
-            html_escape(cache_status)
-        )
-    } else {
-        String::new()
+            html_escape(cache.label())
+        ),
+        _ => String::new(),
     };
 
     format!(
@@ -523,7 +521,7 @@ fn generate_report_html(
         date = html_escape(timestamp_human),
         name = html_escape(&site.name),
         email = html_escape(&site.client_email),
-        backup = html_escape(backup_status),
+        backup = html_escape(action_label(*backup_status)),
         cache_line = cache_line_html,
         wp_before = html_escape(wp_before),
         wp_after = html_escape(wp_after),
@@ -535,7 +533,12 @@ fn generate_report_html(
     )
 }
 
-fn generate_email_text(site: &SiteInfo, timestamp_human: &str, summary: &RunSummary) -> String {
+/// How the Report and the Mail draft show the Backup or the cache purge.
+fn action_label(state: Option<ActionState>) -> &'static str {
+    state.map_or("", ActionState::label)
+}
+
+fn generate_mail_draft(site: &SiteInfo, timestamp_human: &str, summary: &RunSummary) -> String {
     let RunSummary {
         wp_version_before: wp_before,
         wp_version_after: wp_after,
@@ -568,9 +571,9 @@ fn generate_email_text(site: &SiteInfo, timestamp_human: &str, summary: &RunSumm
     ));
     lines.push(String::new());
     lines.push("Résumé de l'intervention :".into());
-    lines.push(format!("- Sauvegarde avant intervention : {}", backup_status));
-    if cache_status != "SKIPPED" && !cache_status.starts_with("SKIPPED") {
-        lines.push(format!("- Purge du cache : {}", cache_status));
+    lines.push(format!("- Sauvegarde avant intervention : {}", action_label(*backup_status)));
+    if let Some(cache) = cache_status.filter(|cache| !cache.is_skipped()) {
+        lines.push(format!("- Purge du cache : {}", cache.label()));
     }
     lines.push(format!("- Version WordPress : {} -> {}", wp_before, wp_after));
     lines.push(String::new());
@@ -617,6 +620,17 @@ fn generate_email_text(site: &SiteInfo, timestamp_human: &str, summary: &RunSumm
 // Progress: the live log in the UI and the log file
 // ─────────────────────────────────────────────
 
+/// One line of a run's log file.
+fn log_line(level: &LogLevel, message: &str) -> String {
+    let level = match level {
+        LogLevel::Info => "INFO",
+        LogLevel::Warning => "WARN",
+        LogLevel::Error => "ERROR",
+        LogLevel::Success => "OK",
+    };
+    format!("[{}] [{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), level, message)
+}
+
 /// Sends each log line to the UI as a `LogEvent` and, for a live run, appends
 /// it to the run's log file.
 struct ChannelLog {
@@ -635,14 +649,8 @@ impl RunObserver for ChannelLog {
 
     fn log(&mut self, level: LogLevel, message: &str) {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let level_str = match &level {
-            LogLevel::Info => "INFO",
-            LogLevel::Warning => "WARN",
-            LogLevel::Error => "ERROR",
-            LogLevel::Success => "OK",
-        };
         if let Some(file) = &mut self.log_file {
-            let _ = writeln!(file, "[{}] [{}] {}", ts, level_str, message);
+            let _ = writeln!(file, "{}", log_line(&level, message));
         }
         let _ = self.on_event.send(LogEvent {
             timestamp: ts,
@@ -654,14 +662,85 @@ impl RunObserver for ChannelLog {
     }
 }
 
+/// Writes the BEFORE/AFTER snapshots of a live run next to its Report as soon
+/// as they are collected, so a run that stops later keeps them.
+struct SnapshotWriter<'a> {
+    progress: &'a mut dyn RunObserver,
+    files: &'a RunFiles,
+    site_id: &'a str,
+}
+
+impl RunObserver for SnapshotWriter<'_> {
+    fn step(&mut self, label: &str) {
+        self.progress.step(label);
+    }
+
+    fn log(&mut self, level: LogLevel, message: &str) {
+        self.progress.log(level, message);
+    }
+
+    fn snapshot(&mut self, name: &str, json: &str) {
+        let file = format!("{}_{}_{}.json", self.files.timestamp, self.site_id, name);
+        if let Err(e) = fs::write(self.files.snapshots.join(&file), json) {
+            let msg = format!("Impossible d'écrire l'instantané {} : {}", file, e);
+            self.progress.log(LogLevel::Warning, &msg);
+        }
+    }
+}
+
 // ─────────────────────────────────────────────
 // Main entry point (called from spawn_blocking)
 // ─────────────────────────────────────────────
 
-const REPORT_STEP: &str = "Génération du rapport HTML";
-const MAIL_DRAFT_STEP: &str = "Génération du brouillon email";
-/// The Steps a live run adds after the remote Steps of the plan.
-const LOCAL_STEPS: [&str; 2] = [REPORT_STEP, MAIL_DRAFT_STEP];
+/// A Step a live run adds after the remote Steps of the plan: it writes one
+/// file of the run.
+#[derive(Clone, Copy, PartialEq)]
+enum LocalStep {
+    Report,
+    MailDraft,
+}
+
+/// The one list of local Steps: what a live run does after the plan, and how
+/// many Steps it adds to the total.
+const LOCAL_STEPS: [LocalStep; 2] = [LocalStep::Report, LocalStep::MailDraft];
+
+impl LocalStep {
+    fn label(self) -> &'static str {
+        match self {
+            LocalStep::Report => "Génération du rapport HTML",
+            LocalStep::MailDraft => "Génération du brouillon de mail",
+        }
+    }
+
+    /// The file it writes and what goes in it.
+    fn file(self, site: &SiteInfo, files: &RunFiles, summary: &RunSummary) -> (PathBuf, String) {
+        match self {
+            LocalStep::Report => (
+                files.report.clone(),
+                generate_report_html(site, &files.timestamp_human, summary, None),
+            ),
+            LocalStep::MailDraft => (
+                files.mail.clone(),
+                generate_mail_draft(site, &files.timestamp_human, summary),
+            ),
+        }
+    }
+
+    /// What it is called in its log lines.
+    fn what(self) -> &'static str {
+        match self {
+            LocalStep::Report => "le rapport HTML",
+            LocalStep::MailDraft => "le brouillon de mail",
+        }
+    }
+
+    fn done(self) -> &'static str {
+        match self {
+            LocalStep::Report => "Rapport HTML généré",
+            LocalStep::MailDraft => "Brouillon de mail généré",
+        }
+    }
+}
 
 /// Run a Dry run of `site`, streaming its log to the UI. Writes no log file,
 /// Report, Mail draft or run history entry.
@@ -682,7 +761,7 @@ pub fn dry_run_sync(
     );
     let mut remote = SshWp::new(site.clone());
     let outcome = run::dry_run(&site, &mut remote, &mut progress, &cancel_flag);
-    if let Outcome::Succeeded { .. } = outcome {
+    if matches!(outcome, Outcome::Succeeded { .. } | Outcome::Warnings { .. }) {
         progress.log(
             LogLevel::Success,
             &format!("Dry run de {} terminé : aucune écriture envoyée.", site.name),
@@ -716,6 +795,12 @@ impl RunFolders {
     }
 }
 
+/// How a Maintenance run's start time names its files and its run history
+/// entry.
+fn run_timestamp(started: DateTime<Local>) -> String {
+    started.format("%Y-%m-%d_%H-%M-%S").to_string()
+}
+
 /// The files of one Maintenance run, named after its start time.
 pub struct RunFiles {
     timestamp: String,
@@ -728,29 +813,31 @@ pub struct RunFiles {
 }
 
 impl RunFiles {
-    pub fn new(folders: &RunFolders, site_id: &str, started: chrono::DateTime<Local>) -> Self {
-        let timestamp = started.format("%Y-%m-%d_%H-%M-%S").to_string();
+    pub fn new(folders: &RunFolders, site_id: &str, started: DateTime<Local>) -> Self {
+        let timestamp = run_timestamp(started);
         RunFiles {
             timestamp_human: started.format("%d/%m/%Y %H:%M").to_string(),
             log: folders.logs.join(format!("{}_{}.log", timestamp, site_id)),
             report: folders.reports.join(format!("{}_{}_report.html", timestamp, site_id)),
-            mail: folders.mails.join(format!("{}_{}_email.txt", timestamp, site_id)),
+            mail: folders.mails.join(format!("{}_{}{}", timestamp, site_id, MAIL_DRAFT_SUFFIX)),
             snapshots: folders.reports.clone(),
             timestamp,
         }
     }
 }
 
-/// Run a Maintenance run of `site`: the remote Steps, then the Report and the
-/// Mail draft. `Err` only when the run cannot start (folders, log file).
+/// Run a Maintenance run of `site` started at `started`: the remote Steps,
+/// then the Report and the Mail draft. `Err` only when the run cannot start
+/// (folders, log file).
 pub fn run_maintenance_sync(
     site: SiteInfo,
+    started: DateTime<Local>,
     on_event: Channel<LogEvent>,
     cancel_flag: Arc<AtomicBool>,
-) -> Result<Outcome<MaintenanceResult>, String> {
+) -> Result<Outcome<CompletedRun>, String> {
     let folders = RunFolders::under(&wp_maint_base_dir());
     folders.create()?;
-    let files = RunFiles::new(&folders, &site.id, Local::now());
+    let files = RunFiles::new(&folders, &site.id, started);
     let log_file = File::create(&files.log)
         .map_err(|e| format!("Impossible de créer le fichier de log : {}", e))?;
 
@@ -772,14 +859,12 @@ fn write_interrupted_report(
     progress: &mut dyn RunObserver,
     files: &RunFiles,
     summary: &RunSummary,
-    step: &str,
-    reason: &str,
+    interruption: &Interruption,
 ) {
     if !summary.updates_started {
         return;
     }
-    let interruption = Interruption { step, reason };
-    let html = generate_report_html(site, &files.timestamp_human, summary, Some(&interruption));
+    let html = generate_report_html(site, &files.timestamp_human, summary, Some(interruption));
     match fs::write(&files.report, html) {
         Ok(()) => progress.log(
             LogLevel::Warning,
@@ -792,88 +877,62 @@ fn write_interrupted_report(
     }
 }
 
-/// The Maintenance run itself, writing the Report and the Mail draft to
-/// `files`.
+/// The Maintenance run itself, writing the snapshots, the Report and the
+/// Mail draft to `files`.
 fn maintain(
     site: &SiteInfo,
     remote: &mut dyn RemoteWp,
     progress: &mut dyn RunObserver,
     cancel_flag: &AtomicBool,
     files: &RunFiles,
-) -> Outcome<MaintenanceResult> {
+) -> Outcome<CompletedRun> {
     progress.log(
         LogLevel::Info,
         &format!("Démarrage de la maintenance pour {} ({})", site.name, site.id),
     );
 
-    let (summary, warnings) = match run::execute(site, remote, progress, cancel_flag) {
-        Outcome::Succeeded { summary, warnings } => (summary, warnings),
+    let mut observer = SnapshotWriter { progress, files, site_id: &site.id };
+    let outcome = run::execute(site, remote, &mut observer, cancel_flag);
+    let progress = observer.progress;
+    let (summary, warnings) = match outcome {
+        Outcome::Succeeded { summary } => (summary, Vec::new()),
+        Outcome::Warnings { summary, warnings } => (summary, warnings),
         Outcome::Failed { step, reason, summary } => {
-            write_interrupted_report(site, progress, files, &summary, &step, &reason);
+            let interruption = Interruption { step: &step, reason: &reason };
+            write_interrupted_report(site, progress, files, &summary, &interruption);
             return Outcome::Failed { step, reason, summary };
         }
         Outcome::Cancelled { step, summary } => {
-            write_interrupted_report(site, progress, files, &summary, &step, "Annulée par l'utilisateur");
+            let interruption = Interruption { step: &step, reason: CANCELLED_BY_USER };
+            write_interrupted_report(site, progress, files, &summary, &interruption);
             return Outcome::Cancelled { step, summary };
         }
     };
 
-    for (kind, json) in [
-        ("plugins_before", &summary.plugins_before_json),
-        ("themes_before", &summary.themes_before_json),
-        ("plugins_after", &summary.plugins_after_json),
-        ("themes_after", &summary.themes_after_json),
-    ] {
-        let path = files
-            .snapshots
-            .join(format!("{}_{}_{}.json", files.timestamp, site.id, kind));
-        fs::write(&path, json).ok();
-    }
-
     // The local Steps end the run like the remote ones: cancelled before they
-    // start, failed when their file cannot be written.
-    let local_steps = [
-        (
-            REPORT_STEP,
-            &files.report,
-            generate_report_html(site, &files.timestamp_human, &summary, None),
-            "le rapport HTML",
-            "Rapport HTML généré",
-        ),
-        (
-            MAIL_DRAFT_STEP,
-            &files.mail,
-            generate_email_text(site, &files.timestamp_human, &summary),
-            "le brouillon email",
-            "Brouillon email généré",
-        ),
-    ];
-    for (step, path, content, what, done) in local_steps {
+    // start, failed when their file cannot be written. Either way a Report
+    // already written is replaced by an interrupted one.
+    for local in LOCAL_STEPS {
+        let step = local.label();
         if cancel_flag.load(Ordering::Relaxed) {
-            if step == REPORT_STEP {
-                let reason = "Annulée par l'utilisateur";
-                write_interrupted_report(site, progress, files, &summary, step, reason);
-            }
+            let interruption = Interruption { step, reason: CANCELLED_BY_USER };
+            write_interrupted_report(site, progress, files, &summary, &interruption);
             return Outcome::Cancelled { step: step.into(), summary };
         }
         progress.step(step);
-        if let Err(e) = fs::write(path, content) {
-            let reason = format!("Impossible d'écrire {} : {}", what, e);
+        let (path, content) = local.file(site, files, &summary);
+        if let Err(e) = fs::write(&path, content) {
+            let reason = format!("Impossible d'écrire {} : {}", local.what(), e);
             progress.log(LogLevel::Error, &reason);
+            let interruption = Interruption { step, reason: &reason };
+            write_interrupted_report(site, progress, files, &summary, &interruption);
             return Outcome::Failed { step: step.into(), reason, summary };
         }
-        progress.log(LogLevel::Success, &format!("{} : {}", done, path.display()));
+        progress.log(LogLevel::Success, &format!("{} : {}", local.done(), path.display()));
     }
 
-    let ending = if warnings.is_empty() {
-        "terminée avec succès !".to_string()
-    } else {
-        format!("terminée avec {} avertissement(s).", warnings.len())
-    };
-    progress.log(LogLevel::Success, &format!("Maintenance de {} {}", site.name, ending));
-
-    Outcome::Succeeded {
-        summary: MaintenanceResult {
+    let outcome = Outcome::went_through(
+        CompletedRun {
             site_id: site.id.clone(),
             timestamp: files.timestamp.clone(),
             backup_status: summary.backup_status,
@@ -887,7 +946,15 @@ fn maintain(
             mail_path: files.mail.to_string_lossy().to_string(),
         },
         warnings,
-    }
+    );
+    let ending = match &outcome {
+        Outcome::Warnings { warnings, .. } => {
+            format!("terminée avec {} avertissement(s).", warnings.len())
+        }
+        _ => "terminée avec succès !".to_string(),
+    };
+    progress.log(LogLevel::Success, &format!("Maintenance de {} {}", site.name, ending));
+    outcome
 }
 
 // ─────────────────────────────────────────────
@@ -916,7 +983,7 @@ mod tests {
         folders: &RunFolders,
         remote: &mut ScriptedWp,
         cancel: &AtomicBool,
-    ) -> Outcome<MaintenanceResult> {
+    ) -> Outcome<CompletedRun> {
         let started = Local.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
         let site = site(true, true);
         let files = RunFiles::new(folders, &site.id, started);
@@ -1053,6 +1120,50 @@ mod tests {
         assert_eq!(list_mails_in(&folders.mails, "client-a").unwrap().len(), 1);
     }
 
+    #[test]
+    fn failed_run_keeps_the_before_snapshots() {
+        let folders = folders("before-snapshots");
+        let mut remote = healthy_site().answer("updraftplus backup", "Error: disk full", 1);
+        remote.answers.get_mut("updraftplus backup").unwrap().pop_front();
+
+        maintain_in(&folders, &mut remote, &AtomicBool::new(false));
+
+        let plugins = folders.reports.join("2026-12-02_10-00-00_client-a_plugins_before.json");
+        assert_eq!(fs::read_to_string(plugins).unwrap(), crate::run::fake::PLUGINS_BEFORE);
+        assert!(folders.reports.join("2026-12-02_10-00-00_client-a_themes_before.json").exists());
+    }
+
+    #[test]
+    fn cancel_after_the_report_marks_it_interrupted_and_leaves_no_mail_draft() {
+        let folders = folders("cancel-after-report");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Local.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let site = site(true, true);
+        let files = RunFiles::new(&folders, &site.id, started);
+        let mut observer = RecordingObserver {
+            cancel_on_step: Some((LocalStep::Report.label().into(), cancel.clone())),
+            ..Default::default()
+        };
+
+        let outcome = maintain(&site, &mut healthy_site(), &mut observer, &cancel, &files);
+
+        assert!(matches!(outcome, Outcome::Cancelled { .. }), "{outcome:?}");
+        assert!(only_report(&folders).contains("interrompu"));
+        assert!(no_mail_draft(&folders));
+    }
+
+    #[test]
+    fn mail_draft_that_cannot_be_written_marks_the_report_interrupted() {
+        let folders = folders("mail-draft-fails");
+        fs::remove_dir_all(&folders.mails).unwrap();
+        fs::write(&folders.mails, "not a folder").unwrap();
+
+        let outcome = maintain_in(&folders, &mut healthy_site(), &AtomicBool::new(false));
+
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert!(only_report(&folders).contains("interrompu"));
+    }
+
     fn history_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "wp-maint-hist-{}-{}",
@@ -1063,18 +1174,17 @@ mod tests {
         dir
     }
 
+    fn started() -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 4, 15, 10, 0, 0).unwrap()
+    }
+
     #[test]
-    fn each_outcome_is_recorded_with_its_value() {
+    fn each_outcome_is_recorded_with_its_value_and_the_run_start() {
         let dir = history_dir("outcomes");
-        let path = dir.join("run_history.json");
         let summary = RunSummary::default();
         let runs: Vec<(&str, Result<Outcome, String>, &str)> = vec![
-            ("ok", Ok(Outcome::Succeeded { summary: summary.clone(), warnings: vec![] }), "succeeded"),
-            (
-                "warn",
-                Ok(Outcome::Succeeded { summary: summary.clone(), warnings: vec!["w".into()] }),
-                "warnings",
-            ),
+            ("ok", Ok(Outcome::went_through(summary.clone(), vec![])), "succeeded"),
+            ("warn", Ok(Outcome::went_through(summary.clone(), vec!["w".into()])), "warnings"),
             (
                 "fail",
                 Ok(Outcome::Failed { step: "Backup".into(), reason: "r".into(), summary }),
@@ -1082,14 +1192,15 @@ mod tests {
             ),
             ("cancel", Ok(Outcome::Cancelled { step: "Backup".into(), summary: RunSummary::default() }), "cancelled"),
             ("nostart", Err("Impossible de créer le dossier".into()), "failed"),
+            ("task-died", Err("Tâche interrompue".into()), "failed"),
         ];
 
         for (site, outcome, _) in &runs {
-            record_run_at(&path, site, outcome, "2026-04-15_10-00-00").expect("record");
+            record_run_under(&dir, site, started(), outcome);
         }
 
         let file: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(run_history_path(&dir)).unwrap()).unwrap();
         for (site, _, expected) in &runs {
             assert_eq!(
                 file[site],
@@ -1102,10 +1213,53 @@ mod tests {
     }
 
     #[test]
+    fn history_timestamp_is_the_one_naming_the_run_files() {
+        let folders = folders("history-timestamp");
+        let started = Local.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let base = folders.logs.parent().unwrap().to_path_buf();
+
+        let outcome = maintain_in(&folders, &mut healthy_site(), &AtomicBool::new(false));
+        record_run_under(&base, "client-a", started, &Ok(outcome));
+
+        let report = &list_reports_in(&folders.reports, "client-a").unwrap()[0];
+        let history = list_run_history_from(&run_history_path(&base)).unwrap();
+        assert_eq!(history["client-a"].timestamp, report.timestamp);
+    }
+
+    #[test]
+    fn history_that_cannot_be_written_is_a_warning_in_the_run_log() {
+        let dir = history_dir("unwritable");
+        let folders = RunFolders::under(&dir);
+        folders.create().unwrap();
+        // A folder where the run history file should be.
+        fs::create_dir_all(run_history_path(&dir)).unwrap();
+
+        record_run_under(&dir, "client-a", started(), &Err::<Outcome, _>("x".into()));
+
+        let log = folders.logs.join("2026-04-15_10-00-00_client-a.log");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("[WARN] Historique non enregistré"), "{log}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn mail_drafts_under_the_old_and_the_new_name_are_both_listed() {
+        let folders = folders("mail-names");
+        let draft = "To: contact@example.com\nSubject: Rapport\n\nBonjour,";
+        fs::write(folders.mails.join("2026-04-15_10-00-00_client-a_email.txt"), draft).unwrap();
+        fs::write(folders.mails.join("2026-04-16_10-00-00_client-a_mail.txt"), draft).unwrap();
+
+        let mails = list_mails_in(&folders.mails, "client-a").unwrap();
+
+        let timestamps: Vec<&str> = mails.iter().map(|m| m.timestamp.as_str()).collect();
+        assert_eq!(timestamps, ["2026-04-16_10-00-00", "2026-04-15_10-00-00"]);
+    }
+
+    #[test]
     fn old_success_format_is_read_as_succeeded_or_failed() {
         let dir = history_dir("old-format");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("run_history.json");
+        let path = run_history_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
             r#"{
@@ -1126,8 +1280,8 @@ mod tests {
         );
 
         // Recording another Site keeps the old entries.
-        record_run_at(&path, "new", &Ok(Outcome::<RunSummary>::Cancelled { step: "Backup".into(), summary: RunSummary::default() }), "2026-04-17_10-00-00")
-            .expect("record");
+        let cancelled = Outcome::<RunSummary>::Cancelled { step: "Backup".into(), summary: RunSummary::default() };
+        record_run_under(&dir, "new", started(), &Ok(cancelled));
         let history = list_run_history_from(&path).unwrap();
         assert_eq!(history["ko"].outcome, OutcomeKind::Failed);
         assert_eq!(history["new"].outcome, OutcomeKind::Cancelled);
