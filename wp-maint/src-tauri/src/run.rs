@@ -51,7 +51,7 @@ pub const CANCELLED: &str = "Maintenance annulée par l'utilisateur.";
 /// Run the remote Steps of a maintenance on `site`, in order.
 ///
 /// Stops with `Err` when a fatal Step fails (connection, WP-CLI check,
-/// BEFORE/AFTER state) or when `cancel` is set before a Step starts.
+/// BEFORE/AFTER state, an enabled Backup) or when `cancel` is set before a Step starts.
 pub fn execute(
     site: &SiteInfo,
     remote: &mut dyn RemoteWp,
@@ -74,7 +74,7 @@ pub fn execute(
     run.observer.log(LogLevel::Success, &msg);
 
     run.step("Sauvegarde UpdraftPlus")?;
-    run.summary.backup_status = run.optional_plugin_action(OptionalAction {
+    let backup = run.optional_plugin_action(OptionalAction {
         enabled: site.backup_enabled,
         plugin: "updraftplus",
         subcommand: "updraftplus backup",
@@ -84,6 +84,14 @@ pub fn execute(
         done: "Sauvegarde terminée avec succès",
         failed: "Sauvegarde échouée",
     });
+    run.summary.backup_status = match backup {
+        Ok(status) => status.into(),
+        // Updating a Site without a fresh Backup risks an unrecoverable Site.
+        Err(failure) => {
+            run.observer.log(LogLevel::Error, &failure);
+            return Err(failure);
+        }
+    };
 
     run.step("Mise à jour du cœur WordPress")?;
     run.update("Mise à jour du cœur WordPress", "core update");
@@ -105,7 +113,7 @@ pub fn execute(
     run.detect_failures();
 
     run.step("Purge du cache WP Rocket")?;
-    run.summary.cache_status = run.optional_plugin_action(OptionalAction {
+    let cache = run.optional_plugin_action(OptionalAction {
         enabled: site.cache_clear_enabled,
         plugin: "wp-rocket",
         subcommand: "rocket clean --confirm",
@@ -115,6 +123,13 @@ pub fn execute(
         done: "Cache purgé avec succès",
         failed: "Purge échouée",
     });
+    run.summary.cache_status = match cache {
+        Ok(status) => status.into(),
+        Err(failure) => {
+            run.observer.log(LogLevel::Warning, &failure);
+            "FAILED".into()
+        }
+    };
 
     run.step("Collecte de l'état final (AFTER)")?;
     run.summary.wp_version_after = run.read("core version")?;
@@ -135,8 +150,8 @@ struct Run<'a> {
 }
 
 /// A Step that runs a plugin's command only when the Site enables it and the
-/// plugin is installed. Returns `SKIPPED`, `SKIPPED (plugin manquant)`, `OK`
-/// or `FAILED`.
+/// plugin is installed. Returns `SKIPPED`, `SKIPPED (plugin manquant)` or `OK`,
+/// or the failure message, which the caller logs and decides whether it is fatal.
 struct OptionalAction {
     enabled: bool,
     plugin: &'static str,
@@ -264,10 +279,10 @@ impl Run<'_> {
         }
     }
 
-    fn optional_plugin_action(&mut self, action: OptionalAction) -> String {
+    fn optional_plugin_action(&mut self, action: OptionalAction) -> Result<&'static str, String> {
         if !action.enabled {
             self.observer.log(LogLevel::Info, action.disabled);
-            return "SKIPPED".into();
+            return Ok("SKIPPED");
         }
         let installed = self
             .remote
@@ -276,23 +291,18 @@ impl Run<'_> {
             .unwrap_or(false);
         if !installed {
             self.observer.log(LogLevel::Warning, action.missing);
-            return "SKIPPED (plugin manquant)".into();
+            return Ok("SKIPPED (plugin manquant)");
         }
         self.observer.log(LogLevel::Info, action.starting);
         match self.remote.wp(action.subcommand) {
             Ok(WpOutput { code: 0, .. }) => {
                 self.observer.log(LogLevel::Success, action.done);
-                "OK".into()
+                Ok("OK")
             }
             Ok(WpOutput { stdout, code }) => {
-                let msg = format!("{} (code {}) : {}", action.failed, code, stdout.trim());
-                self.observer.log(LogLevel::Warning, &msg);
-                "FAILED".into()
+                Err(format!("{} (code {}) : {}", action.failed, code, stdout.trim()))
             }
-            Err(e) => {
-                self.observer.log(LogLevel::Warning, &format!("{} : {}", action.failed, e));
-                "FAILED".into()
-            }
+            Err(e) => Err(format!("{} : {}", action.failed, e)),
         }
     }
 }
@@ -524,6 +534,49 @@ mod tests {
 
         assert!(err.contains("code 127"));
         assert_eq!(observer.steps.last().unwrap(), "Vérification de WordPress et WP-CLI");
+    }
+
+    fn sent_an_update(remote: &ScriptedWp) -> bool {
+        remote
+            .calls
+            .iter()
+            .any(|c| c.split_whitespace().any(|word| word == "update"))
+    }
+
+    #[test]
+    fn failed_backup_fails_at_the_backup_step_before_any_update() {
+        let mut remote = healthy_site().answer("updraftplus backup", "Error: disk full", 1);
+        // healthy_site already queued a successful backup: drop it.
+        remote.answers.get_mut("updraftplus backup").unwrap().pop_front();
+        let mut observer = RecordingObserver::default();
+
+        let err = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
+            .unwrap_err();
+
+        assert!(err.contains("disk full"), "the error says why: {err}");
+        assert_eq!(observer.steps.last().unwrap(), "Sauvegarde UpdraftPlus");
+        assert!(observer
+            .logs
+            .iter()
+            .any(|(level, m)| *level == LogLevel::Error && m.contains("disk full")));
+        assert!(!sent_an_update(&remote), "no update after a failed Backup: {:?}", remote.calls);
+    }
+
+    #[test]
+    fn missing_updraftplus_continues_with_a_warning() {
+        let mut remote = healthy_site().answer("plugin is-installed updraftplus", "", 1);
+        let mut observer = RecordingObserver::default();
+
+        let summary = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
+            .expect("a missing UpdraftPlus does not stop the run");
+
+        assert_eq!(summary.backup_status, "SKIPPED (plugin manquant)");
+        assert!(observer
+            .logs
+            .iter()
+            .any(|(level, m)| *level == LogLevel::Warning && m.contains("UpdraftPlus non installé")));
+        assert!(!remote.calls.iter().any(|c| c == "updraftplus backup"));
+        assert!(sent_an_update(&remote));
     }
 
     #[test]
