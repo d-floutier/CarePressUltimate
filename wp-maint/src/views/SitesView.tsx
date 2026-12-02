@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { SiteInfo, RunRecord } from "../types";
+import type { SiteInfo, RunRecord, OutcomeKind } from "../types";
 import { SiteFormModal } from "../components/SiteFormModal";
 import "./SitesView.css";
 
@@ -209,8 +209,8 @@ function SiteCard({
 
       {/* Last run status */}
       {lastRun && (
-        <div className={`site-last-run ${lastRun.success ? "site-last-run--ok" : "site-last-run--fail"}`}>
-          {lastRun.success ? "✓" : "✗"}{" "}
+        <div className={`site-last-run site-last-run--${lastRun.outcome}`}>
+          {OUTCOME_BADGES[lastRun.outcome]}{" "}
           {formatTimestamp(lastRun.timestamp)}
         </div>
       )}
@@ -252,6 +252,14 @@ function SiteCard({
     </div>
   );
 }
+
+/** One distinct badge per Outcome of the last Maintenance run. */
+const OUTCOME_BADGES: Record<OutcomeKind, string> = {
+  succeeded: "✓ Succès",
+  warnings: "⚠ Avertissements",
+  failed: "✗ Échec",
+  cancelled: "⊘ Annulée",
+};
 
 function formatTimestamp(ts: string): string {
   // ts format: "2026-04-15_10-30-00"

@@ -124,15 +124,9 @@ async fn run_maintenance(
 
     // Removed even when the task itself failed, so the Site can run again.
     state.cancel_flags.lock().unwrap().remove(&site_id);
-    let outcome = outcome.map_err(|e| format!("Tâche interrompue : {:?}", e))??;
-
-    if let Outcome::Succeeded { summary, .. } = &outcome {
-        let record = RunRecord {
-            timestamp: summary.timestamp.clone(),
-            success: true,
-        };
-        maintenance::save_run_record(&site_id, record).ok();
-    }
+    let outcome = outcome.map_err(|e| format!("Tâche interrompue : {:?}", e))?;
+    maintenance::record_run(&site_id, &outcome).ok();
+    let outcome = outcome?;
 
     let (title, body) = outcome.notification(&site_name);
     let _ = app.notification().builder().title(&title).body(&body).show();

@@ -86,9 +86,13 @@ export interface MaintenanceResult {
   mail_path: string;
 }
 
+/** The four Outcomes as the run history stores them. */
+export type OutcomeKind = "succeeded" | "warnings" | "failed" | "cancelled";
+
+/** Mirrors `maintenance::RunRecord`: the last Maintenance run of a Site. */
 export interface RunRecord {
   timestamp: string;
-  success: boolean;
+  outcome: OutcomeKind;
 }
 
 export interface ReportInfo {

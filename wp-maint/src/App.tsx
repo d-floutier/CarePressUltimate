@@ -29,16 +29,14 @@ function App() {
   // Path of the most recent mail draft (set after a successful maintenance run)
   const [lastMailPath, setLastMailPath] = useState<string | null>(null);
 
-  // Load run history on mount
-  useEffect(() => {
+  /** Reload the run history, which the backend writes at the end of every Maintenance run. */
+  function refreshRunHistory() {
     invoke<Record<string, RunRecord>>("list_run_history")
       .then(setRunHistory)
       .catch(() => {});
-  }, []);
-
-  function updateRunHistory(siteId: string, record: RunRecord) {
-    setRunHistory((prev) => ({ ...prev, [siteId]: record }));
   }
+
+  useEffect(refreshRunHistory, []);
 
   // ── Runs (live maintenance and Dry run) ────────────────
 
@@ -130,12 +128,13 @@ function App() {
       });
     } catch {
       runNotStarted(siteId);
+      refreshRunHistory();
       return;
     }
     endRun(siteId, outcome);
+    refreshRunHistory();
     if (outcome.kind !== "succeeded") return;
     const result = outcome.summary;
-    updateRunHistory(siteId, { timestamp: result.timestamp, success: true });
     // Auto-navigate to the Report of a succeeded run
     setLastReportPath(result.report_path);
     setLastMailPath(result.mail_path);
