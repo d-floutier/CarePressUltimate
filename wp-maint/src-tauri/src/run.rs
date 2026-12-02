@@ -46,6 +46,11 @@ pub struct RunSummary {
     pub plugins_after_json: String,
     pub themes_before_json: String,
     pub themes_after_json: String,
+    /// Whether an update Step (past the Backup) has started: from then on the
+    /// Site has changed.
+    pub updates_started: bool,
+    /// The updates WP-CLI reported as done, in order, as logged.
+    pub updates_done: Vec<String>,
 }
 
 /// How a Maintenance run or a Dry run ended, sent as is across the Tauri seam
@@ -67,7 +72,8 @@ pub enum Outcome<S = RunSummary> {
         summary: RunSummary,
     },
     /// The user cancelled; `step` is the Step that did not complete.
-    Cancelled { step: String },
+    /// `summary` holds what the Steps before it collected and did.
+    Cancelled { step: String, summary: RunSummary },
 }
 
 impl<S> Outcome<S> {
@@ -90,7 +96,7 @@ impl<S> Outcome<S> {
                 format!("Échec à l'étape {}", step),
                 format!("Maintenance de {} : {}", site_name, reason),
             ),
-            Outcome::Cancelled { step } => (
+            Outcome::Cancelled { step, .. } => (
                 "Annulée".to_string(),
                 format!("Maintenance de {} annulée à l'étape {}.", site_name, step),
             ),
@@ -272,7 +278,10 @@ fn run(
             reason,
             summary: run.summary,
         },
-        Err(Stop::Cancelled) => Outcome::Cancelled { step },
+        Err(Stop::Cancelled) => Outcome::Cancelled {
+            step,
+            summary: run.summary,
+        },
     }
 }
 
@@ -308,6 +317,9 @@ impl Run<'_> {
         self.current = step;
         self.check_cancel()?;
         self.observer.step(step.label());
+        if self.mode == Mode::Live && step.access() == Access::Write && step != Step::Backup {
+            self.summary.updates_started = true;
+        }
         Ok(())
     }
 
@@ -468,6 +480,7 @@ impl Run<'_> {
             Ok(WpOutput { stdout, code: 0 }) => {
                 let msg = format!("{} — {}", label, last_line(&stdout, "OK"));
                 self.observer.log(LogLevel::Success, &msg);
+                self.summary.updates_done.push(msg);
             }
             Ok(WpOutput { stdout, code }) => {
                 let msg = format!("{} — code {} : {}", label, code, last_line(&stdout, "(pas de sortie)"));
@@ -575,8 +588,9 @@ fn names(output: &str) -> Vec<String> {
         .collect()
 }
 
+/// Test doubles for the Maintenance run, shared with `maintenance.rs` tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use super::*;
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
@@ -585,17 +599,21 @@ mod tests {
     /// answers gives them in order and repeats the last one; an unscripted
     /// subcommand succeeds with no output.
     #[derive(Default)]
-    struct ScriptedWp {
-        connect_error: Option<String>,
-        answers: HashMap<String, VecDeque<(String, i32)>>,
-        calls: Vec<String>,
+    pub(crate) struct ScriptedWp {
+        pub(crate) connect_error: Option<String>,
+        pub(crate) answers: HashMap<String, VecDeque<(String, i32)>>,
+        pub(crate) calls: Vec<String>,
         /// Sets the flag once this subcommand is sent, as a user clicking
         /// Cancel while it runs.
-        cancel_on: Option<(String, Arc<AtomicBool>)>,
+        pub(crate) cancel_on: Option<(String, Arc<AtomicBool>)>,
+        /// The connection drops once this subcommand has answered: every
+        /// later subcommand fails.
+        pub(crate) lose_connection_after: Option<String>,
+        pub(crate) connection_lost: bool,
     }
 
     impl ScriptedWp {
-        fn answer(mut self, subcommand: &str, stdout: &str, code: i32) -> Self {
+        pub(crate) fn answer(mut self, subcommand: &str, stdout: &str, code: i32) -> Self {
             self.answers
                 .entry(subcommand.to_string())
                 .or_default()
@@ -614,6 +632,12 @@ mod tests {
 
         fn wp(&mut self, subcommand: &str) -> Result<WpOutput, String> {
             self.calls.push(subcommand.to_string());
+            if self.connection_lost {
+                return Err("Connexion SSH perdue".into());
+            }
+            if self.lose_connection_after.as_deref() == Some(subcommand) {
+                self.connection_lost = true;
+            }
             if let Some((trigger, cancel)) = &self.cancel_on {
                 if trigger == subcommand {
                     cancel.store(true, Ordering::Relaxed);
@@ -629,9 +653,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingObserver {
-        steps: Vec<String>,
-        logs: Vec<(LogLevel, String)>,
+    pub(crate) struct RecordingObserver {
+        pub(crate) steps: Vec<String>,
+        pub(crate) logs: Vec<(LogLevel, String)>,
     }
 
     impl RunObserver for RecordingObserver {
@@ -643,21 +667,7 @@ mod tests {
         }
     }
 
-    fn succeeded(outcome: Outcome) -> (RunSummary, Vec<String>) {
-        match outcome {
-            Outcome::Succeeded { summary, warnings } => (summary, warnings),
-            other => panic!("the run should succeed: {other:?}"),
-        }
-    }
-
-    fn failed(outcome: Outcome) -> (String, String) {
-        match outcome {
-            Outcome::Failed { step, reason, .. } => (step, reason),
-            other => panic!("the run should fail: {other:?}"),
-        }
-    }
-
-    fn site(backup: bool, cache: bool) -> SiteInfo {
+    pub(crate) fn site(backup: bool, cache: bool) -> SiteInfo {
         SiteInfo {
             id: "client-a".into(),
             name: "Studio Exemple".into(),
@@ -675,11 +685,11 @@ mod tests {
         }
     }
 
-    const PLUGINS_BEFORE: &str = r#"[{"name":"akismet","version":"5.0"}]"#;
-    const PLUGINS_AFTER: &str = r#"[{"name":"akismet","version":"5.1"}]"#;
+    pub(crate) const PLUGINS_BEFORE: &str = r#"[{"name":"akismet","version":"5.0"}]"#;
+    pub(crate) const PLUGINS_AFTER: &str = r#"[{"name":"akismet","version":"5.1"}]"#;
 
     /// A site where every Step succeeds and one plugin gets updated.
-    fn healthy_site() -> ScriptedWp {
+    pub(crate) fn healthy_site() -> ScriptedWp {
         ScriptedWp::default()
             .answer("core version", "6.4.0", 0)
             .answer("core version", "6.4.0", 0)
@@ -693,6 +703,36 @@ mod tests {
             .answer("updraftplus backup", "Backup complete", 0)
             .answer("rocket clean --confirm", "Success", 0)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::*;
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    fn succeeded(outcome: Outcome) -> (RunSummary, Vec<String>) {
+        match outcome {
+            Outcome::Succeeded { summary, warnings } => (summary, warnings),
+            other => panic!("the run should succeed: {other:?}"),
+        }
+    }
+
+    fn cancelled_at(outcome: Outcome) -> String {
+        match outcome {
+            Outcome::Cancelled { step, .. } => step,
+            other => panic!("the run should be cancelled: {other:?}"),
+        }
+    }
+
+    fn failed(outcome: Outcome) -> (String, String) {
+        match outcome {
+            Outcome::Failed { step, reason, .. } => (step, reason),
+            other => panic!("the run should fail: {other:?}"),
+        }
+    }
+
 
     const STEPS: [&str; 13] = [
         "Vérification de la connexion SSH",
@@ -733,6 +773,15 @@ mod tests {
                 plugins_after_json: PLUGINS_AFTER.into(),
                 themes_before_json: "[]".into(),
                 themes_after_json: "[]".into(),
+                updates_started: true,
+                updates_done: vec![
+                    "Mise à jour du cœur WordPress — OK".into(),
+                    "Plugin akismet — Success: Updated 1 of 1 plugins.".into(),
+                    "Mise à jour des thèmes — OK".into(),
+                    "Mise à jour des traductions (cœur) — OK".into(),
+                    "Mise à jour des traductions (plugins) — OK".into(),
+                    "Mise à jour des traductions (thèmes) — OK".into(),
+                ],
             }
         );
         for sent in [
@@ -875,10 +924,7 @@ mod tests {
 
         let outcome = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(true));
 
-        assert_eq!(
-            outcome,
-            Outcome::Cancelled { step: "Vérification de la connexion SSH".into() }
-        );
+        assert_eq!(cancelled_at(outcome), "Vérification de la connexion SSH");
         assert!(observer.steps.is_empty());
         assert!(remote.calls.is_empty());
     }
@@ -897,7 +943,7 @@ mod tests {
 
         let outcome = execute(&site(true, true), &mut remote, &mut observer, &cancel);
 
-        assert_eq!(outcome, Outcome::Cancelled { step: "Mise à jour des plugins".into() });
+        assert_eq!(cancelled_at(outcome), "Mise à jour des plugins");
         assert!(remote.calls.iter().any(|c| c == "plugin update akismet"));
         assert!(!remote.calls.iter().any(|c| c == "plugin update woocommerce"));
         // Already updated plugins stay updated: nothing is sent after the cancel.
@@ -969,7 +1015,7 @@ mod tests {
 
         let outcome = dry_run(&site(true, true), &mut remote, &mut observer, &cancel);
 
-        assert_eq!(outcome, Outcome::Cancelled { step: "Mise à jour du cœur WordPress".into() });
+        assert_eq!(cancelled_at(outcome), "Mise à jour du cœur WordPress");
         assert_eq!(observer.steps.last().unwrap(), "Sauvegarde UpdraftPlus");
     }
 
@@ -991,11 +1037,14 @@ mod tests {
 
     #[test]
     fn outcome_crosses_the_tauri_seam_tagged_by_kind() {
-        let cancelled = Outcome::<RunSummary>::Cancelled { step: "Mise à jour des plugins".into() };
-        assert_eq!(
-            serde_json::to_value(&cancelled).unwrap(),
-            serde_json::json!({ "kind": "cancelled", "step": "Mise à jour des plugins" })
-        );
+        let cancelled = Outcome::<RunSummary>::Cancelled {
+            step: "Mise à jour des plugins".into(),
+            summary: RunSummary::default(),
+        };
+        let json = serde_json::to_value(&cancelled).unwrap();
+        assert_eq!(json["kind"], "cancelled");
+        assert_eq!(json["step"], "Mise à jour des plugins");
+        assert_eq!(json["summary"]["updates_started"], false);
         let succeeded = Outcome::Succeeded { summary: 1, warnings: vec!["w".into()] };
         assert_eq!(
             serde_json::to_value(&succeeded).unwrap(),

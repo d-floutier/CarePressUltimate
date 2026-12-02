@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
-use crate::run::{self, Mode, Outcome, RunObserver, RunSummary};
+use crate::run::{self, Mode, Outcome, RemoteWp, RunObserver, RunSummary};
 use crate::sites::{wp_maint_base_dir, SiteInfo};
 use crate::ssh::SshWp;
 
@@ -120,13 +120,18 @@ pub fn list_run_history() -> Result<HashMap<String, RunRecord>, String> {
 
 /// Returns all HTML reports for a site, sorted newest first.
 pub fn list_reports(site_id: &str) -> Result<Vec<ReportInfo>, String> {
-    let report_dir = wp_maint_base_dir().join("reports");
+    list_reports_in(&RunFolders::under(&wp_maint_base_dir()).reports, site_id)
+}
+
+/// The Reports of a site in `report_dir`, newest first. An interrupted Report
+/// is listed like any other.
+fn list_reports_in(report_dir: &Path, site_id: &str) -> Result<Vec<ReportInfo>, String> {
     if !report_dir.exists() {
         return Ok(Vec::new());
     }
 
     let suffix = format!("_{}_report.html", site_id);
-    let mut reports: Vec<ReportInfo> = fs::read_dir(&report_dir)
+    let mut reports: Vec<ReportInfo> = fs::read_dir(report_dir)
         .map_err(|e| format!("Impossible de lire le dossier reports : {}", e))?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -197,13 +202,16 @@ fn parse_mail_file(path: &std::path::Path, site_id: &str, timestamp: &str) -> Op
 
 /// Returns all mail drafts for a site, sorted newest first.
 pub fn list_mails(site_id: &str) -> Result<Vec<MailDraft>, String> {
-    let mail_dir = wp_maint_base_dir().join("mails");
+    list_mails_in(&RunFolders::under(&wp_maint_base_dir()).mails, site_id)
+}
+
+fn list_mails_in(mail_dir: &Path, site_id: &str) -> Result<Vec<MailDraft>, String> {
     if !mail_dir.exists() {
         return Ok(Vec::new());
     }
 
     let suffix = format!("_{}_email.txt", site_id);
-    let mut mails: Vec<MailDraft> = fs::read_dir(&mail_dir)
+    let mut mails: Vec<MailDraft> = fs::read_dir(mail_dir)
         .map_err(|e| format!("Impossible de lire le dossier mails : {}", e))?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -310,18 +318,36 @@ fn render_changes_html(changes: &[WpChange]) -> String {
 }
 
 fn render_failures_html(failures: &[String]) -> String {
-    if failures.is_empty() {
-        return "<p class=\"muted\">Aucun échec.</p>".to_string();
+    render_list_html(failures, "Aucun échec.")
+}
+
+fn render_list_html(items: &[String], empty: &str) -> String {
+    if items.is_empty() {
+        return format!("<p class=\"muted\">{}</p>", html_escape(empty));
     }
     let mut html = String::from("<ul>");
-    for f in failures {
+    for f in items {
         html.push_str(&format!("<li>{}</li>", html_escape(f)));
     }
     html.push_str("</ul>");
     html
 }
 
-fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSummary) -> String {
+/// Where and why a Maintenance run stopped after its updates had started.
+struct Interruption<'a> {
+    step: &'a str,
+    reason: &'a str,
+}
+
+/// The Report of a run. An `interruption` marks it "interrompu": it then
+/// lists the updates done before the run stopped instead of the BEFORE/AFTER
+/// comparison.
+fn generate_report_html(
+    site: &SiteInfo,
+    timestamp_human: &str,
+    summary: &RunSummary,
+    interruption: Option<&Interruption>,
+) -> String {
     let RunSummary {
         wp_version_before: wp_before,
         wp_version_after: wp_after,
@@ -333,6 +359,7 @@ fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSum
         plugins_after_json,
         themes_before_json,
         themes_after_json,
+        ..
     } = summary;
     let plugin_changes = compute_changes(plugins_before_json, plugins_after_json);
     let theme_changes = compute_changes(themes_before_json, themes_after_json);
@@ -340,6 +367,44 @@ fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSum
     let theme_changes_html = render_changes_html(&theme_changes);
     let plugin_failures_html = render_failures_html(plugin_failures);
     let theme_failures_html = render_failures_html(theme_failures);
+
+    let wp_after = if wp_after.is_empty() { "(non relevée)" } else { wp_after.as_str() };
+    let (title_suffix, interruption_html, updates_html) = match interruption {
+        None => (
+            "",
+            String::new(),
+            format!(
+                r#"<div class="box">
+    <h2>Plugins mis à jour</h2>
+    {plugin_changes_html}
+  </div>
+  <div class="box">
+    <h2>Thèmes mis à jour</h2>
+    {theme_changes_html}
+  </div>"#
+            ),
+        ),
+        Some(Interruption { step, reason }) => (
+            " (interrompu)",
+            format!(
+                r#"<div class="box interrupted">
+    <h2>Maintenance interrompue</h2>
+    <p><span class="label">Étape :</span> {}</p>
+    <p><span class="label">Raison :</span> {}</p>
+  </div>
+  "#,
+                html_escape(step),
+                html_escape(reason)
+            ),
+            format!(
+                r#"<div class="box">
+    <h2>Mises à jour effectuées avant l'interruption</h2>
+    {}
+  </div>"#,
+                render_list_html(&summary.updates_done, "Aucune mise à jour terminée")
+            ),
+        ),
+    };
 
     let cache_line_html = if !cache_status.starts_with("SKIPPED") {
         format!(
@@ -355,7 +420,7 @@ fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSum
 <html lang="fr">
 <head>
   <meta charset="UTF-8">
-  <title>Rapport de maintenance - {domain}</title>
+  <title>Rapport de maintenance{title_suffix} - {domain}</title>
   <style>
     body {{ font-family: Arial, sans-serif; color: #222; margin: 24px; line-height: 1.5; }}
     h1, h2 {{ color: #111; }}
@@ -365,10 +430,12 @@ fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSum
     th, td {{ border: 1px solid #ddd; padding: 10px; text-align: left; vertical-align: top; }}
     th {{ background: #f0f0f0; }}
     .muted {{ color: #666; font-style: italic; }}
+    .interrupted {{ background: #fff4e5; border-color: #f0b46c; }}
   </style>
 </head>
 <body>
-  <h1>Rapport de maintenance WordPress</h1>
+  <h1>Rapport de maintenance WordPress{title_suffix}</h1>
+  {interruption}
   <div class="meta">
     <p><span class="label">Date :</span> {date}</p>
     <p><span class="label">Site :</span> {name}</p>
@@ -381,14 +448,7 @@ fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSum
     {cache_line}
     <p><span class="label">Version WordPress :</span> {wp_before} → {wp_after}</p>
   </div>
-  <div class="box">
-    <h2>Plugins mis à jour</h2>
-    {plugin_changes}
-  </div>
-  <div class="box">
-    <h2>Thèmes mis à jour</h2>
-    {theme_changes}
-  </div>
+  {updates}
   <div class="box">
     <h2>Mises à jour échouées</h2>
     <p><strong>Plugins :</strong></p>
@@ -406,8 +466,9 @@ fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSum
         cache_line = cache_line_html,
         wp_before = html_escape(wp_before),
         wp_after = html_escape(wp_after),
-        plugin_changes = plugin_changes_html,
-        theme_changes = theme_changes_html,
+        title_suffix = title_suffix,
+        interruption = interruption_html,
+        updates = updates_html,
         plugin_failures = plugin_failures_html,
         theme_failures = theme_failures_html,
     )
@@ -425,6 +486,7 @@ fn generate_email_text(site: &SiteInfo, timestamp_human: &str, summary: &RunSumm
         plugins_after_json,
         themes_before_json,
         themes_after_json,
+        ..
     } = summary;
     let plugin_changes = compute_changes(plugins_before_json, plugins_after_json);
     let theme_changes = compute_changes(themes_before_json, themes_after_json);
@@ -568,6 +630,56 @@ pub fn dry_run_sync(
     outcome
 }
 
+/// The folders a Maintenance run writes its log, Report and Mail draft to.
+pub struct RunFolders {
+    pub logs: PathBuf,
+    pub reports: PathBuf,
+    pub mails: PathBuf,
+}
+
+impl RunFolders {
+    pub fn under(base_dir: &Path) -> Self {
+        RunFolders {
+            logs: base_dir.join("logs"),
+            reports: base_dir.join("reports"),
+            mails: base_dir.join("mails"),
+        }
+    }
+
+    fn create(&self) -> Result<(), String> {
+        for dir in [&self.logs, &self.reports, &self.mails] {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Impossible de créer le dossier : {}", e))?;
+        }
+        Ok(())
+    }
+}
+
+/// The files of one Maintenance run, named after its start time.
+pub struct RunFiles {
+    timestamp: String,
+    timestamp_human: String,
+    log: PathBuf,
+    report: PathBuf,
+    mail: PathBuf,
+    /// Where the BEFORE/AFTER snapshots go, next to the Report.
+    snapshots: PathBuf,
+}
+
+impl RunFiles {
+    pub fn new(folders: &RunFolders, site_id: &str, started: chrono::DateTime<Local>) -> Self {
+        let timestamp = started.format("%Y-%m-%d_%H-%M-%S").to_string();
+        RunFiles {
+            timestamp_human: started.format("%d/%m/%Y %H:%M").to_string(),
+            log: folders.logs.join(format!("{}_{}.log", timestamp, site_id)),
+            report: folders.reports.join(format!("{}_{}_report.html", timestamp, site_id)),
+            mail: folders.mails.join(format!("{}_{}_email.txt", timestamp, site_id)),
+            snapshots: folders.reports.clone(),
+            timestamp,
+        }
+    }
+}
+
 /// Run a Maintenance run of `site`: the remote Steps, then the Report and the
 /// Mail draft. `Err` only when the run cannot start (folders, log file).
 pub fn run_maintenance_sync(
@@ -575,24 +687,10 @@ pub fn run_maintenance_sync(
     on_event: Channel<LogEvent>,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<Outcome<MaintenanceResult>, String> {
-    let base_dir = wp_maint_base_dir();
-    let log_dir = base_dir.join("logs");
-    let report_dir = base_dir.join("reports");
-    let mail_dir = base_dir.join("mails");
-
-    for dir in &[&log_dir, &report_dir, &mail_dir] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Impossible de créer le dossier : {}", e))?;
-    }
-
-    let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let timestamp_human = Local::now().format("%d/%m/%Y %H:%M").to_string();
-
-    let log_path = log_dir.join(format!("{}_{}.log", timestamp, site.id));
-    let report_path = report_dir.join(format!("{}_{}_report.html", timestamp, site.id));
-    let mail_path = mail_dir.join(format!("{}_{}_email.txt", timestamp, site.id));
-
-    let log_file = File::create(&log_path)
+    let folders = RunFolders::under(&wp_maint_base_dir());
+    folders.create()?;
+    let files = RunFiles::new(&folders, &site.id, Local::now());
+    let log_file = File::create(&files.log)
         .map_err(|e| format!("Impossible de créer le fichier de log : {}", e))?;
 
     let mut progress = ChannelLog {
@@ -601,18 +699,62 @@ pub fn run_maintenance_sync(
         step: 0,
         step_total: (run::step_total(Mode::Live) + LOCAL_STEPS.len()) as u32,
     };
+    let mut remote = SshWp::new(site.clone());
+    Ok(maintain(&site, &mut remote, &mut progress, &cancel_flag, &files))
+}
+
+/// Once the updates have started the Site has changed: a run that stops
+/// still leaves a Report, marked "interrompu", of what was done. No Mail
+/// draft goes with it.
+fn write_interrupted_report(
+    site: &SiteInfo,
+    progress: &mut dyn RunObserver,
+    files: &RunFiles,
+    summary: &RunSummary,
+    step: &str,
+    reason: &str,
+) {
+    if !summary.updates_started {
+        return;
+    }
+    let interruption = Interruption { step, reason };
+    let html = generate_report_html(site, &files.timestamp_human, summary, Some(&interruption));
+    match fs::write(&files.report, html) {
+        Ok(()) => progress.log(
+            LogLevel::Warning,
+            &format!("Rapport interrompu généré : {}", files.report.display()),
+        ),
+        Err(e) => progress.log(
+            LogLevel::Error,
+            &format!("Impossible d'écrire le rapport interrompu : {}", e),
+        ),
+    }
+}
+
+/// The Maintenance run itself, writing the Report and the Mail draft to
+/// `files`.
+fn maintain(
+    site: &SiteInfo,
+    remote: &mut dyn RemoteWp,
+    progress: &mut dyn RunObserver,
+    cancel_flag: &AtomicBool,
+    files: &RunFiles,
+) -> Outcome<MaintenanceResult> {
     progress.log(
         LogLevel::Info,
         &format!("Démarrage de la maintenance pour {} ({})", site.name, site.id),
     );
 
-    let mut remote = SshWp::new(site.clone());
-    let (summary, warnings) = match run::execute(&site, &mut remote, &mut progress, &cancel_flag) {
+    let (summary, warnings) = match run::execute(site, remote, progress, cancel_flag) {
         Outcome::Succeeded { summary, warnings } => (summary, warnings),
         Outcome::Failed { step, reason, summary } => {
-            return Ok(Outcome::Failed { step, reason, summary })
+            write_interrupted_report(site, progress, files, &summary, &step, &reason);
+            return Outcome::Failed { step, reason, summary };
         }
-        Outcome::Cancelled { step } => return Ok(Outcome::Cancelled { step }),
+        Outcome::Cancelled { step, summary } => {
+            write_interrupted_report(site, progress, files, &summary, &step, "Annulée par l'utilisateur");
+            return Outcome::Cancelled { step, summary };
+        }
     };
 
     for (kind, json) in [
@@ -621,7 +763,9 @@ pub fn run_maintenance_sync(
         ("plugins_after", &summary.plugins_after_json),
         ("themes_after", &summary.themes_after_json),
     ] {
-        let path = report_dir.join(format!("{}_{}_{}.json", timestamp, site.id, kind));
+        let path = files
+            .snapshots
+            .join(format!("{}_{}_{}.json", files.timestamp, site.id, kind));
         fs::write(&path, json).ok();
     }
 
@@ -630,28 +774,32 @@ pub fn run_maintenance_sync(
     let local_steps = [
         (
             REPORT_STEP,
-            &report_path,
-            generate_report_html(&site, &timestamp_human, &summary),
+            &files.report,
+            generate_report_html(site, &files.timestamp_human, &summary, None),
             "le rapport HTML",
             "Rapport HTML généré",
         ),
         (
             MAIL_DRAFT_STEP,
-            &mail_path,
-            generate_email_text(&site, &timestamp_human, &summary),
+            &files.mail,
+            generate_email_text(site, &files.timestamp_human, &summary),
             "le brouillon email",
             "Brouillon email généré",
         ),
     ];
     for (step, path, content, what, done) in local_steps {
         if cancel_flag.load(Ordering::Relaxed) {
-            return Ok(Outcome::Cancelled { step: step.into() });
+            if step == REPORT_STEP {
+                let reason = "Annulée par l'utilisateur";
+                write_interrupted_report(site, progress, files, &summary, step, reason);
+            }
+            return Outcome::Cancelled { step: step.into(), summary };
         }
         progress.step(step);
         if let Err(e) = fs::write(path, content) {
             let reason = format!("Impossible d'écrire {} : {}", what, e);
             progress.log(LogLevel::Error, &reason);
-            return Ok(Outcome::Failed { step: step.into(), reason, summary });
+            return Outcome::Failed { step: step.into(), reason, summary };
         }
         progress.log(LogLevel::Success, &format!("{} : {}", done, path.display()));
     }
@@ -663,22 +811,22 @@ pub fn run_maintenance_sync(
     };
     progress.log(LogLevel::Success, &format!("Maintenance de {} {}", site.name, ending));
 
-    Ok(Outcome::Succeeded {
+    Outcome::Succeeded {
         summary: MaintenanceResult {
             site_id: site.id.clone(),
-            timestamp,
+            timestamp: files.timestamp.clone(),
             backup_status: summary.backup_status,
             cache_status: summary.cache_status,
             wp_version_before: summary.wp_version_before,
             wp_version_after: summary.wp_version_after,
             plugin_failures: summary.plugin_failures,
             theme_failures: summary.theme_failures,
-            log_path: log_path.to_string_lossy().to_string(),
-            report_path: report_path.to_string_lossy().to_string(),
-            mail_path: mail_path.to_string_lossy().to_string(),
+            log_path: files.log.to_string_lossy().to_string(),
+            report_path: files.report.to_string_lossy().to_string(),
+            mail_path: files.mail.to_string_lossy().to_string(),
         },
         warnings,
-    })
+    }
 }
 
 // ─────────────────────────────────────────────
@@ -688,6 +836,57 @@ pub fn run_maintenance_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::fake::{healthy_site, site, RecordingObserver, ScriptedWp};
+    use chrono::TimeZone;
+
+    /// A fresh base folder for one test's run files.
+    fn folders(test: &str) -> RunFolders {
+        let base = std::env::temp_dir()
+            .join(format!("wp-maint-run-{}-{}", test, std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let folders = RunFolders::under(&base);
+        folders.create().unwrap();
+        folders
+    }
+
+    /// Run a Maintenance run of the test Site against `remote`, writing to
+    /// `folders`.
+    fn maintain_in(
+        folders: &RunFolders,
+        remote: &mut ScriptedWp,
+        cancel: &AtomicBool,
+    ) -> Outcome<MaintenanceResult> {
+        let started = Local.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+        let site = site(true, true);
+        let files = RunFiles::new(folders, &site.id, started);
+        maintain(&site, remote, &mut RecordingObserver::default(), cancel, &files)
+    }
+
+    /// The one Report of the test Site in `folders`, as its HTML.
+    fn only_report(folders: &RunFolders) -> String {
+        let reports = list_reports_in(&folders.reports, "client-a").unwrap();
+        assert_eq!(reports.len(), 1, "one Report expected: {reports:?}");
+        fs::read_to_string(&reports[0].html_path).unwrap()
+    }
+
+    fn no_mail_draft(folders: &RunFolders) -> bool {
+        list_mails_in(&folders.mails, "client-a").unwrap().is_empty()
+    }
+
+    #[test]
+    fn failure_after_the_core_update_leaves_an_interrupted_report_and_no_mail_draft() {
+        let folders = folders("failure-after-core");
+        let mut remote = healthy_site().answer("core update", "Success: WordPress updated.", 0);
+        remote.lose_connection_after = Some("core update".into());
+
+        let outcome = maintain_in(&folders, &mut remote, &AtomicBool::new(false));
+
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        let html = only_report(&folders);
+        assert!(html.contains("interrompu"), "marked interrupted: {html}");
+        assert!(html.contains("Mise à jour du cœur WordPress"), "lists the core update: {html}");
+        assert!(no_mail_draft(&folders));
+    }
 
     #[test]
     fn html_escape_ampersand() {
@@ -739,6 +938,58 @@ mod tests {
         let html = render_failures_html(&["plugin-<xss>".to_string()]);
         assert!(html.contains("&lt;xss&gt;"));
         assert!(!html.contains("<xss>"));
+    }
+
+    #[test]
+    fn cancel_during_plugin_updates_leaves_an_interrupted_report_and_no_mail_draft() {
+        let folders = folders("cancel-in-plugins");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut remote = healthy_site()
+            .answer("plugin update jetpack", "Success: Updated 1 of 1 plugins.", 0);
+        // Three plugins to update instead of healthy_site's one.
+        remote.answers.insert(
+            "plugin list --update=available --field=name".into(),
+            ["akismet\njetpack\nwoocommerce\n".to_string()].map(|o| (o, 0)).into(),
+        );
+        remote.cancel_on = Some(("plugin update jetpack".into(), cancel.clone()));
+
+        let outcome = maintain_in(&folders, &mut remote, &cancel);
+
+        assert!(matches!(outcome, Outcome::Cancelled { .. }), "{outcome:?}");
+        let html = only_report(&folders);
+        assert!(html.contains("interrompu"), "marked interrupted: {html}");
+        assert!(html.contains("Mise à jour du cœur WordPress"), "lists the core update: {html}");
+        assert!(html.contains("Plugin akismet"), "lists the first plugin: {html}");
+        assert!(html.contains("Plugin jetpack"), "lists the plugin being updated: {html}");
+        assert!(!html.contains("woocommerce"), "not the plugin never updated: {html}");
+        assert!(no_mail_draft(&folders));
+    }
+
+    #[test]
+    fn failed_backup_leaves_no_report_and_no_mail_draft() {
+        let folders = folders("failed-backup");
+        let mut remote = healthy_site().answer("updraftplus backup", "Error: disk full", 1);
+        // healthy_site already queued a successful backup: drop it.
+        remote.answers.get_mut("updraftplus backup").unwrap().pop_front();
+
+        let outcome = maintain_in(&folders, &mut remote, &AtomicBool::new(false));
+
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert!(list_reports_in(&folders.reports, "client-a").unwrap().is_empty());
+        assert!(no_mail_draft(&folders));
+    }
+
+    #[test]
+    fn succeeded_run_leaves_a_full_report_and_a_mail_draft() {
+        let folders = folders("succeeded");
+
+        let outcome = maintain_in(&folders, &mut healthy_site(), &AtomicBool::new(false));
+
+        assert!(matches!(outcome, Outcome::Succeeded { .. }), "{outcome:?}");
+        let html = only_report(&folders);
+        assert!(!html.contains("interrompu"), "a full Report: {html}");
+        assert!(html.contains("akismet"), "compares BEFORE and AFTER: {html}");
+        assert_eq!(list_mails_in(&folders.mails, "client-a").unwrap().len(), 1);
     }
 
     #[test]

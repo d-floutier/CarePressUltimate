@@ -60,13 +60,17 @@ export interface RunSummary {
   plugins_after_json: string;
   themes_before_json: string;
   themes_after_json: string;
+  /** An update Step past the Backup has started: the Site has changed. */
+  updates_started: boolean;
+  /** The updates WP-CLI reported as done, in order, as logged. */
+  updates_done: string[];
 }
 
 /** Mirrors `run::Outcome`: how a Maintenance run or a Dry run ended. */
 export type Outcome<S = RunSummary> =
   | { kind: "succeeded"; summary: S; warnings: string[] }
   | { kind: "failed"; step: string; reason: string; summary: RunSummary }
-  | { kind: "cancelled"; step: string };
+  | { kind: "cancelled"; step: string; summary: RunSummary };
 
 export interface MaintenanceResult {
   site_id: string;
