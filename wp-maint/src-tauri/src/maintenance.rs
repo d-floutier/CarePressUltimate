@@ -50,10 +50,55 @@ pub struct MaintenanceResult {
     pub mail_path: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+/// The last run of a Site in `run_history.json`: `{timestamp, outcome}`.
+/// Entries written before the four Outcomes, `{timestamp, success}`, still
+/// read: `true` as `succeeded`, `false` as `failed`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(from = "StoredRunRecord")]
 pub struct RunRecord {
     pub timestamp: String,
-    pub success: bool,
+    pub outcome: OutcomeKind,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredRunRecord {
+    Current { timestamp: String, outcome: OutcomeKind },
+    Old { timestamp: String, success: bool },
+}
+
+impl From<StoredRunRecord> for RunRecord {
+    fn from(stored: StoredRunRecord) -> Self {
+        match stored {
+            StoredRunRecord::Current { timestamp, outcome } => RunRecord { timestamp, outcome },
+            StoredRunRecord::Old { timestamp, success } => RunRecord {
+                timestamp,
+                outcome: if success { OutcomeKind::Succeeded } else { OutcomeKind::Failed },
+            },
+        }
+    }
+}
+
+/// The four Outcomes as the run history stores them.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum OutcomeKind {
+    Succeeded,
+    Warnings,
+    Failed,
+    Cancelled,
+}
+
+impl OutcomeKind {
+    /// A run that could not start (`Err`) counts as failed.
+    fn of<S>(outcome: &Result<Outcome<S>, String>) -> Self {
+        match outcome {
+            Ok(Outcome::Succeeded { warnings, .. }) if warnings.is_empty() => Self::Succeeded,
+            Ok(Outcome::Succeeded { .. }) => Self::Warnings,
+            Ok(Outcome::Failed { .. }) | Err(_) => Self::Failed,
+            Ok(Outcome::Cancelled { .. }) => Self::Cancelled,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -106,8 +151,24 @@ fn list_run_history_from(path: &std::path::Path) -> Result<HashMap<String, RunRe
         .map_err(|e| format!("Impossible de parser run_history.json : {}", e))
 }
 
-pub fn save_run_record(site_id: &str, record: RunRecord) -> Result<(), String> {
-    save_run_record_at(&run_history_path(), site_id, record)
+fn record_run_at<S>(
+    path: &std::path::Path,
+    site_id: &str,
+    outcome: &Result<Outcome<S>, String>,
+    timestamp: &str,
+) -> Result<(), String> {
+    let record = RunRecord {
+        timestamp: timestamp.to_string(),
+        outcome: OutcomeKind::of(outcome),
+    };
+    save_run_record_at(path, site_id, record)
+}
+
+/// Record how a Maintenance run of `site_id` ended, stamped with the current
+/// time. Dry runs are never recorded.
+pub fn record_run<S>(site_id: &str, outcome: &Result<Outcome<S>, String>) -> Result<(), String> {
+    let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    record_run_at(&run_history_path(), site_id, outcome, &timestamp)
 }
 
 pub fn list_run_history() -> Result<HashMap<String, RunRecord>, String> {
@@ -741,26 +802,84 @@ mod tests {
         assert!(!html.contains("<xss>"));
     }
 
-    #[test]
-    fn save_and_read_run_history() {
-        // Use internal path-based helpers to avoid env-var races with parallel tests.
-        let tmpdir = std::env::temp_dir().join(format!(
-            "wp-maint-hist-test-{}",
+    fn history_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wp-maint-hist-{}-{}",
+            name,
             std::process::id()
         ));
-        std::fs::create_dir_all(&tmpdir).unwrap();
-        let history_path = tmpdir.join("run_history.json");
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
 
-        let record = RunRecord {
-            timestamp: "2026-04-15_10-00-00".into(),
-            success: true,
-        };
+    #[test]
+    fn each_outcome_is_recorded_with_its_value() {
+        let dir = history_dir("outcomes");
+        let path = dir.join("run_history.json");
+        let summary = RunSummary::default();
+        let runs: Vec<(&str, Result<Outcome, String>, &str)> = vec![
+            ("ok", Ok(Outcome::Succeeded { summary: summary.clone(), warnings: vec![] }), "succeeded"),
+            (
+                "warn",
+                Ok(Outcome::Succeeded { summary: summary.clone(), warnings: vec!["w".into()] }),
+                "warnings",
+            ),
+            (
+                "fail",
+                Ok(Outcome::Failed { step: "Backup".into(), reason: "r".into(), summary }),
+                "failed",
+            ),
+            ("cancel", Ok(Outcome::Cancelled { step: "Backup".into() }), "cancelled"),
+            ("nostart", Err("Impossible de créer le dossier".into()), "failed"),
+        ];
 
-        save_run_record_at(&history_path, "test-site", record).expect("save should succeed");
-        let history = list_run_history_from(&history_path).expect("read should succeed");
-        assert!(history.contains_key("test-site"), "history should contain test-site");
-        assert!(history["test-site"].success);
+        for (site, outcome, _) in &runs {
+            record_run_at(&path, site, outcome, "2026-04-15_10-00-00").expect("record");
+        }
 
-        std::fs::remove_dir_all(tmpdir).ok();
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (site, _, expected) in &runs {
+            assert_eq!(
+                file[site],
+                serde_json::json!({"timestamp": "2026-04-15_10-00-00", "outcome": expected}),
+                "{}",
+                site
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn old_success_format_is_read_as_succeeded_or_failed() {
+        let dir = history_dir("old-format");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run_history.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "ok": {"timestamp": "2026-04-15_10-00-00", "success": true},
+  "ko": {"timestamp": "2026-04-16_10-00-00", "success": false}
+}"#,
+        )
+        .unwrap();
+
+        let history = list_run_history_from(&path).expect("old file should load");
+        assert_eq!(
+            history["ok"],
+            RunRecord { timestamp: "2026-04-15_10-00-00".into(), outcome: OutcomeKind::Succeeded }
+        );
+        assert_eq!(
+            history["ko"],
+            RunRecord { timestamp: "2026-04-16_10-00-00".into(), outcome: OutcomeKind::Failed }
+        );
+
+        // Recording another Site keeps the old entries.
+        record_run_at(&path, "new", &Ok(Outcome::<RunSummary>::Cancelled { step: "Backup".into() }), "2026-04-17_10-00-00")
+            .expect("record");
+        let history = list_run_history_from(&path).unwrap();
+        assert_eq!(history["ko"].outcome, OutcomeKind::Failed);
+        assert_eq!(history["new"].outcome, OutcomeKind::Cancelled);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -204,12 +204,20 @@
   margin-top: 2px;
 }
 
-.site-last-run--ok {
+.site-last-run--succeeded {
   color: #2e7d32;
 }
 
-.site-last-run--fail {
+.site-last-run--warnings {
+  color: #ef6c00;
+}
+
+.site-last-run--failed {
   color: #c62828;
+}
+
+.site-last-run--cancelled {
+  color: #757575;
 }
 
 .site-last-run--never {
