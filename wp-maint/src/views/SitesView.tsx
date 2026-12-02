@@ -5,9 +5,10 @@ import { SiteFormModal } from "../components/SiteFormModal";
 import "./SitesView.css";
 
 interface SitesViewProps {
-  onDryRun: (siteId: string, siteName: string, output: string) => void;
+  onDryRun: (siteId: string, siteName: string) => void;
   onRunMaintenance: (siteId: string, siteName: string) => void;
   runningIds: Set<string>;
+  dryRunningIds: Set<string>;
   runHistory: Record<string, RunRecord>;
 }
 
@@ -15,6 +16,7 @@ export function SitesView({
   onDryRun,
   onRunMaintenance,
   runningIds,
+  dryRunningIds,
   runHistory,
 }: SitesViewProps) {
   const [sites, setSites] = useState<SiteInfo[]>([]);
@@ -23,7 +25,6 @@ export function SitesView({
   const [showAdd, setShowAdd] = useState(false);
   const [editingSite, setEditingSite] = useState<SiteInfo | undefined>();
   const [opError, setOpError] = useState<string | null>(null);
-  const [dryRunning, setDryRunning] = useState<string | null>(null);
 
   const loadSites = useCallback(() => {
     invoke<SiteInfo[]>("list_sites")
@@ -64,19 +65,6 @@ export function SitesView({
     } catch (e) {
       setOpError(String(e));
       throw e;
-    }
-  }
-
-  async function handleDryRun(site: SiteInfo) {
-    setDryRunning(site.id);
-    setOpError(null);
-    try {
-      const output = await invoke<string>("dry_run", { siteId: site.id });
-      onDryRun(site.id, site.name, output);
-    } catch (e) {
-      setOpError(String(e));
-    } finally {
-      setDryRunning(null);
     }
   }
 
@@ -123,9 +111,9 @@ export function SitesView({
             site={site}
             onEdit={() => setEditingSite(site)}
             onDelete={() => handleDelete(site.id, site.name)}
-            onDryRun={() => handleDryRun(site)}
+            onDryRun={() => onDryRun(site.id, site.name)}
             onRunMaintenance={() => onRunMaintenance(site.id, site.name)}
-            isDryRunning={dryRunning === site.id}
+            isDryRunning={dryRunningIds.has(site.id)}
             isMaintenanceRunning={runningIds.has(site.id)}
             lastRun={runHistory[site.id] ?? null}
           />
@@ -250,7 +238,7 @@ function SiteCard({
           className="btn btn-secondary btn-sm"
           onClick={onDryRun}
           disabled={isDryRunning || isMaintenanceRunning}
-          title="Simuler la maintenance sans connexion SSH"
+          title="Lire le site et lister ce que la maintenance ferait, sans rien modifier"
         >
           {isDryRunning ? "…" : "Dry Run"}
         </button>

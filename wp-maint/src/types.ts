@@ -36,8 +36,6 @@ export interface RunState {
   logs: LogEvent[];
   stepIndex: number;
   stepTotal: number;
-  /** dry-run plain text output */
-  dryRunOutput?: string;
   startedAt: string;
 }
 

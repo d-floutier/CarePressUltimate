@@ -39,37 +39,27 @@ function App() {
     setRunHistory((prev) => ({ ...prev, [siteId]: record }));
   }
 
-  // ── Dry run ────────────────────────────────────────────
+  // ── Runs (live maintenance and Dry run) ────────────────
 
-  function handleDryRun(siteId: string, siteName: string, output: string) {
-    const run: RunState = {
-      siteId,
-      siteName,
-      mode: "dry-run",
-      status: "success",
-      logs: [],
-      stepIndex: 0,
-      stepTotal: 0,
-      dryRunOutput: output,
-      startedAt: new Date().toISOString(),
-    };
-    setRuns((prev) => ({ ...prev, [siteId]: run }));
-    setActiveRunId(siteId);
-    setActiveView("execution");
+  function setRunStatus(siteId: string, status: RunState["status"]) {
+    setRuns((prev) => {
+      const existing = prev[siteId];
+      if (!existing) return prev;
+      return { ...prev, [siteId]: { ...existing, status } };
+    });
   }
 
-  // ── Live maintenance ───────────────────────────────────
-
-  async function handleRunMaintenance(siteId: string, siteName: string) {
-    // Mark as running immediately
+  /** Show a new run in the Execution screen and stream its log events into it. */
+  function startRun(siteId: string, siteName: string, mode: RunState["mode"]) {
     const initialRun: RunState = {
       siteId,
       siteName,
-      mode: "maintenance",
+      mode,
       status: "running",
       logs: [],
       stepIndex: 0,
-      stepTotal: 15,
+      // The real total comes from the plan, inside the first log event.
+      stepTotal: 0,
       startedAt: new Date().toISOString(),
     };
     setRuns((prev) => ({ ...prev, [siteId]: initialRun }));
@@ -92,20 +82,31 @@ function App() {
         };
       });
     };
+    return onEvent;
+  }
 
+  function failedOrCancelled(err: unknown): RunState["status"] {
+    return String(err).includes("annulée") ? "cancelled" : "failed";
+  }
+
+  async function handleDryRun(siteId: string, siteName: string) {
+    const onEvent = startRun(siteId, siteName, "dry-run");
+    try {
+      await invoke("dry_run", { siteId, onEvent });
+      setRunStatus(siteId, "success");
+    } catch (err) {
+      setRunStatus(siteId, failedOrCancelled(err));
+    }
+  }
+
+  async function handleRunMaintenance(siteId: string, siteName: string) {
+    const onEvent = startRun(siteId, siteName, "maintenance");
     try {
       const result = await invoke<MaintenanceResult>("run_maintenance", {
         siteId,
         onEvent,
       });
-      setRuns((prev) => {
-        const existing = prev[siteId];
-        if (!existing) return prev;
-        return {
-          ...prev,
-          [siteId]: { ...existing, status: result.success ? "success" : "failed" },
-        };
-      });
+      setRunStatus(siteId, result.success ? "success" : "failed");
       updateRunHistory(siteId, {
         timestamp: result.timestamp,
         success: result.success,
@@ -117,19 +118,7 @@ function App() {
         setActiveView("report");
       }
     } catch (err) {
-      const errMsg = String(err);
-      const wasCancelled = errMsg.includes("annulée");
-      setRuns((prev) => {
-        const existing = prev[siteId];
-        if (!existing) return prev;
-        return {
-          ...prev,
-          [siteId]: {
-            ...existing,
-            status: wasCancelled ? "cancelled" : "failed",
-          },
-        };
-      });
+      setRunStatus(siteId, failedOrCancelled(err));
     }
   }
 
@@ -141,11 +130,14 @@ function App() {
     }
   }
 
-  const runningIds = new Set(
-    Object.values(runs)
-      .filter((r) => r.status === "running")
-      .map((r) => r.siteId)
-  );
+  const runningIdsIn = (mode: RunState["mode"]) =>
+    new Set(
+      Object.values(runs)
+        .filter((r) => r.status === "running" && r.mode === mode)
+        .map((r) => r.siteId)
+    );
+  const runningIds = runningIdsIn("maintenance");
+  const dryRunningIds = runningIdsIn("dry-run");
 
   return (
     <div className="app-layout">
@@ -157,6 +149,7 @@ function App() {
             onDryRun={handleDryRun}
             onRunMaintenance={handleRunMaintenance}
             runningIds={runningIds}
+            dryRunningIds={dryRunningIds}
             runHistory={runHistory}
           />
         )}

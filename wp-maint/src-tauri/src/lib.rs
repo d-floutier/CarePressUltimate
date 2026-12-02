@@ -63,15 +63,35 @@ fn test_connection(site: SiteInfo) -> Result<String, String> {
     ssh::test_connection(&site)
 }
 
-/// Return the dry-run command list for the site with the given id.
+/// Run a Dry run of the site, streaming its log like a live run. It can be
+/// cancelled with `cancel_maintenance`.
 #[tauri::command]
-fn dry_run(site_id: String) -> Result<String, String> {
+async fn dry_run(
+    site_id: String,
+    on_event: Channel<LogEvent>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
     let sites = sites::parse_sites_conf()?;
     let site = sites
-        .iter()
+        .into_iter()
         .find(|s| s.id == site_id)
         .ok_or_else(|| format!("Site '{}' introuvable.", site_id))?;
-    Ok(ssh::dry_run_output(site))
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state
+        .cancel_flags
+        .lock()
+        .unwrap()
+        .insert(site_id.clone(), cancel_flag.clone());
+
+    let result = tokio::task::spawn_blocking(move || {
+        maintenance::dry_run_sync(site, on_event, cancel_flag)
+    })
+    .await
+    .map_err(|e| format!("Tâche interrompue : {:?}", e));
+
+    state.cancel_flags.lock().unwrap().remove(&site_id);
+    result?
 }
 
 // ─────────────────────────────────────────────

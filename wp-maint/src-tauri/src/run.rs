@@ -48,6 +48,109 @@ pub struct RunSummary {
 
 pub const CANCELLED: &str = "Maintenance annulée par l'utilisateur.";
 
+/// Whether a run changes the Site (`Live`) or only reads it (`DryRun`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Live,
+    DryRun,
+}
+
+/// Whether a Step changes the Site.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    Write,
+}
+
+/// A named Step of a Maintenance run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    CheckSsh,
+    CheckWordPress,
+    CollectBefore,
+    Backup,
+    UpdateCore,
+    UpdatePlugins,
+    UpdateThemes,
+    UpdateCoreTranslations,
+    UpdatePluginTranslations,
+    UpdateThemeTranslations,
+    DetectFailures,
+    PurgeCache,
+    CollectAfter,
+}
+
+/// The one list of Steps: the live run, the Dry run and the step total are
+/// all derived from it.
+const PLAN: [Step; 13] = [
+    Step::CheckSsh,
+    Step::CheckWordPress,
+    Step::CollectBefore,
+    Step::Backup,
+    Step::UpdateCore,
+    Step::UpdatePlugins,
+    Step::UpdateThemes,
+    Step::UpdateCoreTranslations,
+    Step::UpdatePluginTranslations,
+    Step::UpdateThemeTranslations,
+    Step::DetectFailures,
+    Step::PurgeCache,
+    Step::CollectAfter,
+];
+
+impl Step {
+    fn label(self) -> &'static str {
+        match self {
+            Step::CheckSsh => "Vérification de la connexion SSH",
+            Step::CheckWordPress => "Vérification de WordPress et WP-CLI",
+            Step::CollectBefore => "Collecte de l'état initial (BEFORE)",
+            Step::Backup => "Sauvegarde UpdraftPlus",
+            Step::UpdateCore => "Mise à jour du cœur WordPress",
+            Step::UpdatePlugins => "Mise à jour des plugins",
+            Step::UpdateThemes => "Mise à jour des thèmes",
+            Step::UpdateCoreTranslations => "Mise à jour des traductions (cœur)",
+            Step::UpdatePluginTranslations => "Mise à jour des traductions (plugins)",
+            Step::UpdateThemeTranslations => "Mise à jour des traductions (thèmes)",
+            Step::DetectFailures => "Détection des mises à jour échouées",
+            Step::PurgeCache => "Purge du cache WP Rocket",
+            Step::CollectAfter => "Collecte de l'état final (AFTER)",
+        }
+    }
+
+    fn access(self) -> Access {
+        match self {
+            Step::CheckSsh
+            | Step::CheckWordPress
+            | Step::CollectBefore
+            | Step::DetectFailures
+            | Step::CollectAfter => Access::Read,
+            Step::Backup
+            | Step::UpdateCore
+            | Step::UpdatePlugins
+            | Step::UpdateThemes
+            | Step::UpdateCoreTranslations
+            | Step::UpdatePluginTranslations
+            | Step::UpdateThemeTranslations
+            | Step::PurgeCache => Access::Write,
+        }
+    }
+
+    /// The Dry run stops after the cache purge: the AFTER state and the
+    /// failure detection only mean something once the updates were sent.
+    fn in_dry_run(self) -> bool {
+        !matches!(self, Step::DetectFailures | Step::CollectAfter)
+    }
+}
+
+fn steps(mode: Mode) -> impl Iterator<Item = Step> {
+    PLAN.into_iter().filter(move |step| mode == Mode::Live || step.in_dry_run())
+}
+
+/// How many Steps a run in this `mode` goes through.
+pub fn step_total(mode: Mode) -> usize {
+    steps(mode).count()
+}
+
 /// Run the remote Steps of a maintenance on `site`, in order.
 ///
 /// Stops with `Err` when a fatal Step fails (connection, WP-CLI check,
@@ -59,100 +162,58 @@ pub fn execute(
     observer: &mut dyn RunObserver,
     cancel: &AtomicBool,
 ) -> Result<RunSummary, String> {
-    let mut run = Run { site, remote, observer, cancel, summary: RunSummary::default() };
+    run(Mode::Live, site, remote, observer, cancel)
+}
 
-    run.step("Vérification de la connexion SSH")?;
-    run.connect()?;
+/// Run the plan's Steps up to the cache purge without changing the Site: read
+/// subcommands really run, write subcommands are only logged as « serait
+/// exécutée ». Fails and can be cancelled like a live run.
+pub fn dry_run(
+    site: &SiteInfo,
+    remote: &mut dyn RemoteWp,
+    observer: &mut dyn RunObserver,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    run(Mode::DryRun, site, remote, observer, cancel).map(|_| ())
+}
 
-    run.step("Vérification de WordPress et WP-CLI")?;
-    run.check_wordpress()?;
-
-    run.step("Collecte de l'état initial (BEFORE)")?;
-    run.summary.wp_version_before = run.read("core version")?;
-    run.summary.plugins_before_json = run.read("plugin list --format=json")?;
-    run.summary.themes_before_json = run.read("theme list --format=json")?;
-    let msg = format!("État BEFORE collecté — WP {}", run.summary.wp_version_before);
-    run.observer.log(LogLevel::Success, &msg);
-
-    run.step("Sauvegarde UpdraftPlus")?;
-    let backup = run.optional_plugin_action(OptionalAction {
-        enabled: site.backup_enabled,
-        plugin: "updraftplus",
-        subcommand: "updraftplus backup",
-        disabled: "Sauvegarde désactivée pour ce site",
-        missing: "UpdraftPlus non installé, sauvegarde ignorée",
-        starting: "Lancement de la sauvegarde UpdraftPlus…",
-        done: "Sauvegarde terminée avec succès",
-        failed: "Sauvegarde échouée",
-    });
-    run.summary.backup_status = match backup {
-        Ok(status) => status.into(),
-        // Updating a Site without a fresh Backup risks an unrecoverable Site.
-        Err(failure) => {
-            run.observer.log(LogLevel::Error, &failure);
-            return Err(failure);
-        }
+fn run(
+    mode: Mode,
+    site: &SiteInfo,
+    remote: &mut dyn RemoteWp,
+    observer: &mut dyn RunObserver,
+    cancel: &AtomicBool,
+) -> Result<RunSummary, String> {
+    let mut run = Run {
+        mode,
+        site,
+        remote,
+        observer,
+        cancel,
+        current: PLAN[0],
+        summary: RunSummary::default(),
     };
-
-    run.step("Mise à jour du cœur WordPress")?;
-    run.update("Mise à jour du cœur WordPress", "core update");
-
-    run.step("Mise à jour des plugins")?;
-    run.update_plugins()?;
-
-    for (label, subcommand) in [
-        ("Mise à jour des thèmes", "theme update --all"),
-        ("Mise à jour des traductions (cœur)", "language core update"),
-        ("Mise à jour des traductions (plugins)", "language plugin update --all"),
-        ("Mise à jour des traductions (thèmes)", "language theme update --all"),
-    ] {
-        run.step(label)?;
-        run.update(label, subcommand);
+    for step in steps(mode) {
+        run.step(step)?;
+        run.perform(step)?;
     }
-
-    run.step("Détection des mises à jour échouées")?;
-    run.detect_failures();
-
-    run.step("Purge du cache WP Rocket")?;
-    let cache = run.optional_plugin_action(OptionalAction {
-        enabled: site.cache_clear_enabled,
-        plugin: "wp-rocket",
-        subcommand: "rocket clean --confirm",
-        disabled: "Purge du cache désactivée pour ce site",
-        missing: "WP Rocket non installé, purge ignorée",
-        starting: "Purge du cache WP Rocket…",
-        done: "Cache purgé avec succès",
-        failed: "Purge échouée",
-    });
-    run.summary.cache_status = match cache {
-        Ok(status) => status.into(),
-        Err(failure) => {
-            run.observer.log(LogLevel::Warning, &failure);
-            "FAILED".into()
-        }
-    };
-
-    run.step("Collecte de l'état final (AFTER)")?;
-    run.summary.wp_version_after = run.read("core version")?;
-    run.summary.plugins_after_json = run.read("plugin list --format=json")?;
-    run.summary.themes_after_json = run.read("theme list --format=json")?;
-    let msg = format!("État AFTER collecté — WP {}", run.summary.wp_version_after);
-    run.observer.log(LogLevel::Success, &msg);
-
     Ok(run.summary)
 }
 
 struct Run<'a> {
+    mode: Mode,
     site: &'a SiteInfo,
     remote: &'a mut dyn RemoteWp,
     observer: &'a mut dyn RunObserver,
     cancel: &'a AtomicBool,
+    current: Step,
     summary: RunSummary,
 }
 
 /// A Step that runs a plugin's command only when the Site enables it and the
-/// plugin is installed. Returns `SKIPPED`, `SKIPPED (plugin manquant)` or `OK`,
-/// or the failure message, which the caller logs and decides whether it is fatal.
+/// plugin is installed. Returns `SKIPPED`, `SKIPPED (plugin manquant)`,
+/// `SKIPPED (dry run)` or `OK`, or the failure message, which the caller logs
+/// and decides whether it is fatal.
 struct OptionalAction {
     enabled: bool,
     plugin: &'static str,
@@ -165,13 +226,105 @@ struct OptionalAction {
 }
 
 impl Run<'_> {
-    fn step(&mut self, label: &str) -> Result<(), String> {
+    fn step(&mut self, step: Step) -> Result<(), String> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        self.observer.step(label);
+        self.current = step;
+        self.observer.step(step.label());
         Ok(())
     }
+
+    fn perform(&mut self, step: Step) -> Result<(), String> {
+        let site = self.site;
+        match step {
+            Step::CheckSsh => self.connect(),
+            Step::CheckWordPress => self.check_wordpress(),
+            Step::CollectBefore => {
+                self.summary.wp_version_before = self.read("core version")?;
+                self.summary.plugins_before_json = self.read("plugin list --format=json")?;
+                self.summary.themes_before_json = self.read("theme list --format=json")?;
+                let msg = format!("État BEFORE collecté — WP {}", self.summary.wp_version_before);
+                self.observer.log(LogLevel::Success, &msg);
+                Ok(())
+            }
+            Step::Backup => {
+                let backup = self.optional_plugin_action(OptionalAction {
+                    enabled: site.backup_enabled,
+                    plugin: "updraftplus",
+                    subcommand: "updraftplus backup",
+                    disabled: "Sauvegarde désactivée pour ce site",
+                    missing: "UpdraftPlus non installé, sauvegarde ignorée",
+                    starting: "Lancement de la sauvegarde UpdraftPlus…",
+                    done: "Sauvegarde terminée avec succès",
+                    failed: "Sauvegarde échouée",
+                });
+                self.summary.backup_status = match backup {
+                    Ok(status) => status.into(),
+                    // Updating a Site without a fresh Backup risks an unrecoverable Site.
+                    Err(failure) => {
+                        self.observer.log(LogLevel::Error, &failure);
+                        return Err(failure);
+                    }
+                };
+                Ok(())
+            }
+            Step::UpdateCore => self.update(step.label(), "core update"),
+            Step::UpdatePlugins => self.update_plugins(),
+            Step::UpdateThemes => self.update(step.label(), "theme update --all"),
+            Step::UpdateCoreTranslations => self.update(step.label(), "language core update"),
+            Step::UpdatePluginTranslations => {
+                self.update(step.label(), "language plugin update --all")
+            }
+            Step::UpdateThemeTranslations => {
+                self.update(step.label(), "language theme update --all")
+            }
+            Step::DetectFailures => {
+                self.detect_failures();
+                Ok(())
+            }
+            Step::PurgeCache => {
+                let cache = self.optional_plugin_action(OptionalAction {
+                    enabled: site.cache_clear_enabled,
+                    plugin: "wp-rocket",
+                    subcommand: "rocket clean --confirm",
+                    disabled: "Purge du cache désactivée pour ce site",
+                    missing: "WP Rocket non installé, purge ignorée",
+                    starting: "Purge du cache WP Rocket…",
+                    done: "Cache purgé avec succès",
+                    failed: "Purge échouée",
+                });
+                self.summary.cache_status = match cache {
+                    Ok(status) => status.into(),
+                    Err(failure) => {
+                        self.observer.log(LogLevel::Warning, &failure);
+                        "FAILED".into()
+                    }
+                };
+                Ok(())
+            }
+            Step::CollectAfter => {
+                self.summary.wp_version_after = self.read("core version")?;
+                self.summary.plugins_after_json = self.read("plugin list --format=json")?;
+                self.summary.themes_after_json = self.read("theme list --format=json")?;
+                let msg = format!("État AFTER collecté — WP {}", self.summary.wp_version_after);
+                self.observer.log(LogLevel::Success, &msg);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a write subcommand may be sent. In a Dry run it is only logged.
+    fn may_write(&mut self, subcommand: &str) -> bool {
+        debug_assert_eq!(self.current.access(), Access::Write, "write in a read Step");
+        if self.mode == Mode::DryRun {
+            let msg = format!("⏭ serait exécutée : `{}`", subcommand);
+            self.observer.log(LogLevel::Info, &msg);
+            return false;
+        }
+        true
+    }
+
 
     fn connect(&mut self) -> Result<(), String> {
         let site = self.site;
@@ -215,7 +368,14 @@ impl Run<'_> {
     }
 
     /// An update whose failure is logged as a warning, and the run goes on.
-    fn update(&mut self, label: &str, subcommand: &str) {
+    fn update(&mut self, label: &str, subcommand: &str) -> Result<(), String> {
+        if self.may_write(subcommand) {
+            self.send_update(label, subcommand);
+        }
+        Ok(())
+    }
+
+    fn send_update(&mut self, label: &str, subcommand: &str) {
         match self.remote.wp(subcommand) {
             Ok(WpOutput { stdout, code: 0 }) => {
                 let msg = format!("{} — {}", label, last_line(&stdout, "OK"));
@@ -256,7 +416,7 @@ impl Run<'_> {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED.into());
             }
-            self.update(&format!("Plugin {}", plugin), &format!("plugin update {}", plugin));
+            self.update(&format!("Plugin {}", plugin), &format!("plugin update {}", plugin))?;
         }
         Ok(())
     }
@@ -298,6 +458,9 @@ impl Run<'_> {
         if !installed {
             self.observer.log(LogLevel::Warning, action.missing);
             return Ok("SKIPPED (plugin manquant)");
+        }
+        if !self.may_write(action.subcommand) {
+            return Ok("SKIPPED (dry run)");
         }
         self.observer.log(LogLevel::Info, action.starting);
         match self.remote.wp(action.subcommand) {
@@ -627,5 +790,74 @@ mod tests {
         // Already updated plugins stay updated: nothing is sent after the cancel.
         assert_eq!(remote.calls.last().unwrap(), "plugin update jetpack");
         assert_eq!(observer.steps.last().unwrap(), "Mise à jour des plugins");
+    }
+
+    /// The write subcommands `healthy_site` gets in a live run.
+    const WRITES: [&str; 8] = [
+        "updraftplus backup",
+        "core update",
+        "plugin update akismet",
+        "theme update --all",
+        "language core update",
+        "language plugin update --all",
+        "language theme update --all",
+        "rocket clean --confirm",
+    ];
+
+    #[test]
+    fn dry_run_sends_every_read_and_only_logs_the_writes() {
+        let mut remote = healthy_site();
+        let mut observer = RecordingObserver::default();
+
+        dry_run(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
+            .expect("the Dry run should succeed");
+
+        for read in [
+            "core version",
+            "plugin list --format=json",
+            "theme list --format=json",
+            "plugin is-installed updraftplus",
+            "plugin list --update=available --field=name",
+            "plugin is-installed wp-rocket",
+        ] {
+            assert!(remote.calls.iter().any(|c| c == read), "should send `{read}`");
+        }
+        for write in WRITES {
+            assert!(!remote.calls.iter().any(|c| c == write), "should not send `{write}`");
+            let logged = format!("⏭ serait exécutée : `{write}`");
+            assert!(
+                observer.logs.iter().any(|(_, m)| *m == logged),
+                "should log `{logged}`: {:?}",
+                observer.logs
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_goes_through_the_live_plan_up_to_the_cache_purge() {
+        let mut live = RecordingObserver::default();
+        execute(&site(true, true), &mut healthy_site(), &mut live, &AtomicBool::new(false)).unwrap();
+        let mut dry = RecordingObserver::default();
+        dry_run(&site(true, true), &mut healthy_site(), &mut dry, &AtomicBool::new(false)).unwrap();
+
+        let live_only = ["Détection des mises à jour échouées", "Collecte de l'état final (AFTER)"];
+        let expected: Vec<&str> = STEPS.into_iter().filter(|s| !live_only.contains(s)).collect();
+        assert_eq!(live.steps, STEPS);
+        assert_eq!(dry.steps, expected);
+        assert_eq!(step_total(Mode::Live), STEPS.len());
+        assert_eq!(step_total(Mode::DryRun), expected.len());
+    }
+
+    #[test]
+    fn cancelled_dry_run_stops_before_the_next_step() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut remote = healthy_site();
+        remote.cancel_on = Some(("plugin is-installed updraftplus".into(), cancel.clone()));
+        let mut observer = RecordingObserver::default();
+
+        let err = dry_run(&site(true, true), &mut remote, &mut observer, &cancel).unwrap_err();
+
+        assert_eq!(err, CANCELLED);
+        assert_eq!(observer.steps.last().unwrap(), "Sauvegarde UpdraftPlus");
     }
 }

@@ -30,6 +30,7 @@ export function ExecutionView({
 
   const currentRun =
     (activeRunId && runs[activeRunId]) || runList[runList.length - 1];
+  const isDryRun = currentRun.mode === "dry-run";
 
   return (
     <div className="execution-view">
@@ -66,44 +67,39 @@ export function ExecutionView({
           <span className="execution-site-id">{currentRun.siteId}</span>
         </div>
         <div className="execution-toolbar-right">
-          {currentRun.mode === "dry-run" && (
+          {isDryRun && (
             <span className="execution-badge dry-run-badge">DRY RUN</span>
           )}
-          {currentRun.mode === "maintenance" &&
-            currentRun.status === "running" && (
-              <button
-                className="btn btn-cancel"
-                onClick={() => onCancelMaintenance(currentRun.siteId)}
-              >
-                Annuler
-              </button>
-            )}
-          {currentRun.mode === "maintenance" &&
-            currentRun.status === "success" && (
-              <span className="execution-badge success-badge">✓ Succès</span>
-            )}
-          {currentRun.mode === "maintenance" &&
-            currentRun.status === "failed" && (
-              <span className="execution-badge failed-badge">✗ Échec</span>
-            )}
-          {currentRun.mode === "maintenance" &&
-            currentRun.status === "cancelled" && (
-              <span className="execution-badge cancelled-badge">
-                — Annulée
-              </span>
-            )}
+          {currentRun.status === "running" && (
+            <button
+              className="btn btn-cancel"
+              onClick={() => onCancelMaintenance(currentRun.siteId)}
+            >
+              Annuler
+            </button>
+          )}
+          {currentRun.status === "success" && (
+            <span className="execution-badge success-badge">✓ Succès</span>
+          )}
+          {currentRun.status === "failed" && (
+            <span className="execution-badge failed-badge">✗ Échec</span>
+          )}
+          {currentRun.status === "cancelled" && (
+            <span className="execution-badge cancelled-badge">— Annulée</span>
+          )}
         </div>
       </div>
 
       {/* Dry-run info banner */}
-      {currentRun.mode === "dry-run" && (
+      {isDryRun && (
         <div className="dry-run-banner">
-          Simulation uniquement — aucune connexion SSH n'a été établie.
+          Lecture seule — les lectures s'exécutent sur le site, les commandes
+          d'écriture sont seulement journalisées.
         </div>
       )}
 
-      {/* Progress bar (maintenance only) */}
-      {currentRun.mode === "maintenance" && currentRun.stepTotal > 0 && (
+      {/* Progress bar: the total comes from the first log event */}
+      {currentRun.stepTotal > 0 && (
         <ProgressBar
           index={currentRun.stepIndex}
           total={currentRun.stepTotal}
@@ -112,31 +108,30 @@ export function ExecutionView({
       )}
 
       {/* Result banners */}
-      {currentRun.mode === "maintenance" &&
-        currentRun.status === "success" && (
-          <div className="result-banner result-banner--success">
-            ✓ Maintenance terminée avec succès
-          </div>
-        )}
-      {currentRun.mode === "maintenance" &&
-        currentRun.status === "failed" && (
-          <div className="result-banner result-banner--failed">
-            ✗ La maintenance a échoué — consultez les logs ci-dessous
-          </div>
-        )}
-      {currentRun.mode === "maintenance" &&
-        currentRun.status === "cancelled" && (
-          <div className="result-banner result-banner--cancelled">
-            — Maintenance annulée par l'utilisateur
-          </div>
-        )}
+      {currentRun.status === "success" && (
+        <div className="result-banner result-banner--success">
+          {isDryRun
+            ? "✓ Dry run terminé — aucune modification envoyée"
+            : "✓ Maintenance terminée avec succès"}
+        </div>
+      )}
+      {currentRun.status === "failed" && (
+        <div className="result-banner result-banner--failed">
+          {isDryRun
+            ? "✗ Le dry run a échoué — consultez les logs ci-dessous"
+            : "✗ La maintenance a échoué — consultez les logs ci-dessous"}
+        </div>
+      )}
+      {currentRun.status === "cancelled" && (
+        <div className="result-banner result-banner--cancelled">
+          {isDryRun
+            ? "— Dry run annulé par l'utilisateur"
+            : "— Maintenance annulée par l'utilisateur"}
+        </div>
+      )}
 
       {/* Output pane */}
-      {currentRun.mode === "dry-run" ? (
-        <pre className="execution-output">{currentRun.dryRunOutput}</pre>
-      ) : (
-        <LogPane logs={currentRun.logs} isRunning={currentRun.status === "running"} />
-      )}
+      <LogPane logs={currentRun.logs} isRunning={currentRun.status === "running"} />
     </div>
   );
 }

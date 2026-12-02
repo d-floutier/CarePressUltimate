@@ -13,7 +13,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// Build the remote WP-CLI command for a given subcommand string (without leading "wp ").
-pub fn build_wp_cmd(site: &SiteInfo, subcommand: &str) -> String {
+fn build_wp_cmd(site: &SiteInfo, subcommand: &str) -> String {
     let wp_cli = site.wp_cli_path.as_deref().unwrap_or("wp");
     let allow_root = if site.allow_root { " --allow-root" } else { "" };
     format!(
@@ -23,57 +23,6 @@ pub fn build_wp_cmd(site: &SiteInfo, subcommand: &str) -> String {
         subcommand,
         allow_root
     )
-}
-
-/// Generate the dry-run text listing all SSH commands that would be executed.
-/// No SSH connection is made.
-pub fn dry_run_output(site: &SiteInfo) -> String {
-    let ssh_cmd = match &site.key_path {
-        Some(key) => format!(
-            "ssh -i {} -p {} -o ConnectTimeout=15 {}@{}",
-            key, site.port, site.user, site.host
-        ),
-        None => format!(
-            "ssh -p {} -o ConnectTimeout=15 {}@{}",
-            site.port, site.user, site.host
-        ),
-    };
-
-    let mut lines: Vec<String> = vec![
-        format!("=== Dry run for {} ===", site.id),
-        String::new(),
-        "SSH:".into(),
-        ssh_cmd,
-        String::new(),
-        "Checks:".into(),
-        build_wp_cmd(site, "core version"),
-        build_wp_cmd(site, "plugin list --format=json"),
-        build_wp_cmd(site, "theme list --format=json"),
-        String::new(),
-    ];
-
-    if site.backup_enabled {
-        lines.push("Backup:".into());
-        lines.push(build_wp_cmd(site, "updraftplus backup"));
-        lines.push(String::new());
-    }
-
-    lines.push("Updates:".into());
-    lines.push(build_wp_cmd(site, "core update"));
-    lines.push(build_wp_cmd(site, "plugin update --all"));
-    lines.push(build_wp_cmd(site, "theme update --all"));
-    lines.push(build_wp_cmd(site, "language core update"));
-    lines.push(build_wp_cmd(site, "language plugin update --all"));
-    lines.push(build_wp_cmd(site, "language theme update --all"));
-    lines.push(String::new());
-
-    if site.cache_clear_enabled {
-        lines.push("Cache:".into());
-        lines.push(build_wp_cmd(site, "rocket clean --confirm"));
-        lines.push(String::new());
-    }
-
-    lines.join("\n")
 }
 
 /// Establish an authenticated SSH session for the given site.
@@ -239,74 +188,6 @@ mod tests {
             backup_enabled: backup,
             cache_clear_enabled: cache,
         }
-    }
-
-    #[test]
-    fn dry_run_contains_site_id() {
-        let site = make_site(true, true, false, None);
-        let output = dry_run_output(&site);
-        assert!(output.contains("=== Dry run for test-site ==="));
-    }
-
-    #[test]
-    fn dry_run_contains_ssh_command() {
-        let site = make_site(false, false, false, None);
-        let output = dry_run_output(&site);
-        assert!(output.contains("ssh -i /home/user/.ssh/id_rsa"));
-        assert!(output.contains("ssh.example.com"));
-    }
-
-    #[test]
-    fn dry_run_no_key_uses_agent() {
-        let mut site = make_site(false, false, false, None);
-        site.key_path = None;
-        let output = dry_run_output(&site);
-        // Should not have -i flag
-        assert!(!output.contains("ssh -i "));
-        assert!(output.contains("ssh -p"));
-    }
-
-    #[test]
-    fn dry_run_includes_backup_when_enabled() {
-        let site = make_site(true, false, false, None);
-        let output = dry_run_output(&site);
-        assert!(output.contains("updraftplus backup"));
-    }
-
-    #[test]
-    fn dry_run_omits_backup_when_disabled() {
-        let site = make_site(false, false, false, None);
-        let output = dry_run_output(&site);
-        assert!(!output.contains("updraftplus backup"));
-    }
-
-    #[test]
-    fn dry_run_includes_cache_when_enabled() {
-        let site = make_site(false, true, false, None);
-        let output = dry_run_output(&site);
-        assert!(output.contains("rocket clean --confirm"));
-    }
-
-    #[test]
-    fn dry_run_omits_cache_when_disabled() {
-        let site = make_site(false, false, false, None);
-        let output = dry_run_output(&site);
-        assert!(!output.contains("rocket clean"));
-    }
-
-    #[test]
-    fn dry_run_allow_root_appends_flag() {
-        let site = make_site(false, false, true, None);
-        let output = dry_run_output(&site);
-        // Every wp command should have --allow-root
-        assert!(output.contains("--allow-root"));
-    }
-
-    #[test]
-    fn dry_run_custom_wp_cli_path() {
-        let site = make_site(false, false, false, Some("/home/user/bin/wp"));
-        let output = dry_run_output(&site);
-        assert!(output.contains("/home/user/bin/wp"));
     }
 
     #[test]

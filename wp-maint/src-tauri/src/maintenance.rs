@@ -9,7 +9,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
-use crate::run::{self, RunObserver, RunSummary};
+use crate::run::{self, Mode, RunObserver, RunSummary};
 use crate::sites::{wp_maint_base_dir, SiteInfo};
 use crate::ssh::SshWp;
 
@@ -501,11 +501,11 @@ fn generate_email_text(site: &SiteInfo, timestamp_human: &str, summary: &RunSumm
 // Progress: the live log in the UI and the log file
 // ─────────────────────────────────────────────
 
-/// Sends each log line to the UI as a `LogEvent` and appends it to the run's
-/// log file.
+/// Sends each log line to the UI as a `LogEvent` and, for a live run, appends
+/// it to the run's log file.
 struct ChannelLog {
     on_event: Channel<LogEvent>,
-    log_file: File,
+    log_file: Option<File>,
     step: u32,
     step_total: u32,
 }
@@ -525,7 +525,9 @@ impl RunObserver for ChannelLog {
             LogLevel::Error => "ERROR",
             LogLevel::Success => "OK",
         };
-        let _ = writeln!(self.log_file, "[{}] [{}] {}", ts, level_str, message);
+        if let Some(file) = &mut self.log_file {
+            let _ = writeln!(file, "[{}] [{}] {}", ts, level_str, message);
+        }
         let _ = self.on_event.send(LogEvent {
             timestamp: ts,
             level,
@@ -540,8 +542,36 @@ impl RunObserver for ChannelLog {
 // Main entry point (called from spawn_blocking)
 // ─────────────────────────────────────────────
 
-/// The 13 remote Steps of the Maintenance run, then the Report and the Mail draft.
-const STEP_TOTAL: u32 = 15;
+const REPORT_STEP: &str = "Génération du rapport HTML";
+const MAIL_DRAFT_STEP: &str = "Génération du brouillon email";
+/// The Steps a live run adds after the remote Steps of the plan.
+const LOCAL_STEPS: [&str; 2] = [REPORT_STEP, MAIL_DRAFT_STEP];
+
+/// Run a Dry run of `site`, streaming its log to the UI. Writes no log file,
+/// Report, Mail draft or run history entry.
+pub fn dry_run_sync(
+    site: SiteInfo,
+    on_event: Channel<LogEvent>,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut progress = ChannelLog {
+        on_event,
+        log_file: None,
+        step: 0,
+        step_total: run::step_total(Mode::DryRun) as u32,
+    };
+    progress.log(
+        LogLevel::Info,
+        &format!("Démarrage du dry run pour {} ({})", site.name, site.id),
+    );
+    let mut remote = SshWp::new(site.clone());
+    run::dry_run(&site, &mut remote, &mut progress, &cancel_flag)?;
+    progress.log(
+        LogLevel::Success,
+        &format!("Dry run de {} terminé : aucune écriture envoyée.", site.name),
+    );
+    Ok(())
+}
 
 pub fn run_maintenance_sync(
     site: SiteInfo,
@@ -568,7 +598,12 @@ pub fn run_maintenance_sync(
     let log_file = File::create(&log_path)
         .map_err(|e| format!("Impossible de créer le fichier de log : {}", e))?;
 
-    let mut progress = ChannelLog { on_event, log_file, step: 0, step_total: STEP_TOTAL };
+    let mut progress = ChannelLog {
+        on_event,
+        log_file: Some(log_file),
+        step: 0,
+        step_total: (run::step_total(Mode::Live) + LOCAL_STEPS.len()) as u32,
+    };
     progress.log(
         LogLevel::Info,
         &format!("Démarrage de la maintenance pour {} ({})", site.name, site.id),
@@ -588,7 +623,7 @@ pub fn run_maintenance_sync(
     }
 
     check_cancel(&cancel_flag)?;
-    progress.step("Génération du rapport HTML");
+    progress.step(REPORT_STEP);
     let report_html = generate_report_html(&site, &timestamp_human, &summary);
     fs::write(&report_path, &report_html)
         .map_err(|e| format!("Impossible d'écrire le rapport HTML : {}", e))?;
@@ -598,7 +633,7 @@ pub fn run_maintenance_sync(
     );
 
     check_cancel(&cancel_flag)?;
-    progress.step("Génération du brouillon email");
+    progress.step(MAIL_DRAFT_STEP);
     let email_text = generate_email_text(&site, &timestamp_human, &summary);
     fs::write(&mail_path, &email_text)
         .map_err(|e| format!("Impossible d'écrire le brouillon email : {}", e))?;
