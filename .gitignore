@@ -25,3 +25,8 @@ mails/
 # configuration réelle des sites (données clients) : voir config/sites.conf.example
 config/sites.conf
 config/run_history.json
+
+# Sandcastle
+.sandcastle/.env
+.sandcastle/logs/
+.sandcastle/worktrees/

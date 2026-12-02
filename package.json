@@ -1,0 +1,22 @@
+{
+  "name": "carepress-ultimate",
+  "private": true,
+  "type": "module",
+  "description": "Outillage du repo : usine à agents (Sandcastle) et hook pre-commit. L'app est dans wp-maint/.",
+  "scripts": {
+    "prepare": "husky",
+    "typecheck": "npm --prefix wp-maint exec -- tsc --noEmit -p wp-maint/tsconfig.json",
+    "typecheck:factory": "tsc --noEmit -p .sandcastle/agent-workflows",
+    "test": "sh scripts/cargo.sh test",
+    "check": "npm run typecheck && npm run test",
+    "sandcastle": "tsx .sandcastle/main.ts"
+  },
+  "devDependencies": {
+    "@ai-hero/sandcastle": "^0.18.0",
+    "@types/node": "^26.6.11",
+    "husky": "^9.1.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "zod": "^4.6.7"
+  }
+}
