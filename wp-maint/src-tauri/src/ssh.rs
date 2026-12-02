@@ -4,6 +4,7 @@ use std::net::ToSocketAddrs;
 use std::net::TcpStream;
 use std::time::Duration;
 
+use crate::run::{RemoteWp, WpOutput};
 use crate::sites::SiteInfo;
 
 /// Shell-quote a string using single quotes.
@@ -77,7 +78,7 @@ pub fn dry_run_output(site: &SiteInfo) -> String {
 
 /// Establish an authenticated SSH session for the given site.
 /// Returns the session ready for use.
-pub fn connect(site: &SiteInfo) -> Result<Session, String> {
+fn connect(site: &SiteInfo) -> Result<Session, String> {
     let addr_str = format!("{}:{}", site.host, site.port);
 
     let sock_addr = addr_str
@@ -150,7 +151,7 @@ pub fn connect(site: &SiteInfo) -> Result<Session, String> {
 
 /// Execute a command on an already-authenticated SSH session.
 /// Returns (stdout, exit_status).
-pub fn exec_remote(sess: &Session, cmd: &str) -> Result<(String, i32), String> {
+fn exec_remote(sess: &Session, cmd: &str) -> Result<(String, i32), String> {
     let mut channel = sess
         .channel_session()
         .map_err(|e| format!("Impossible de créer le canal SSH : {}", e))?;
@@ -173,17 +174,48 @@ pub fn exec_remote(sess: &Session, cmd: &str) -> Result<(String, i32), String> {
     Ok((output, exit_status))
 }
 
-/// Establish an SSH connection using the given site credentials and run `echo CONNECTED`.
-/// Supports both key-file authentication and SSH agent authentication.
-pub fn test_connection(site: &SiteInfo) -> Result<String, String> {
-    let sess = connect(site)?;
-    let (output, _) = exec_remote(&sess, "echo CONNECTED")?;
-    let trimmed = output.trim();
-    if trimmed.ends_with("CONNECTED") || trimmed == "CONNECTED" {
-        Ok("Connexion SSH OK".into())
-    } else {
-        Err(format!("Réponse SSH inattendue : {:?}", trimmed))
+/// The SSH adapter of `RemoteWp`: WP-CLI on the Site's server, run in its
+/// WordPress directory with its WP-CLI binary and `--allow-root` setting.
+pub struct SshWp {
+    site: SiteInfo,
+    session: Option<Session>,
+}
+
+impl SshWp {
+    pub fn new(site: SiteInfo) -> Self {
+        SshWp { site, session: None }
     }
+}
+
+impl RemoteWp for SshWp {
+    /// Supports both key-file authentication and SSH agent authentication,
+    /// then checks the server answers `echo CONNECTED`.
+    fn connect(&mut self) -> Result<(), String> {
+        let sess = connect(&self.site)?;
+        let (output, _) = exec_remote(&sess, "echo CONNECTED")
+            .map_err(|e| format!("Échec du test SSH : {}", e))?;
+        let trimmed = output.trim();
+        if !trimmed.ends_with("CONNECTED") {
+            return Err(format!("Réponse SSH inattendue : {:?}", trimmed));
+        }
+        self.session = Some(sess);
+        Ok(())
+    }
+
+    fn wp(&mut self, subcommand: &str) -> Result<WpOutput, String> {
+        let sess = self
+            .session
+            .as_ref()
+            .ok_or_else(|| "Aucune connexion SSH ouverte.".to_string())?;
+        let (stdout, code) = exec_remote(sess, &build_wp_cmd(&self.site, subcommand))?;
+        Ok(WpOutput { stdout, code })
+    }
+}
+
+/// Check the given site credentials, for the site form's "Tester" button.
+pub fn test_connection(site: &SiteInfo) -> Result<String, String> {
+    SshWp::new(site.clone()).connect()?;
+    Ok("Connexion SSH OK".into())
 }
 
 #[cfg(test)]

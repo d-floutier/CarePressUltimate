@@ -9,8 +9,9 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
+use crate::run::{self, RunObserver, RunSummary};
 use crate::sites::{wp_maint_base_dir, SiteInfo};
-use crate::ssh::{build_wp_cmd, connect, exec_remote};
+use crate::ssh::SshWp;
 
 // ─────────────────────────────────────────────
 // Public types
@@ -327,20 +328,19 @@ fn render_failures_html(failures: &[String]) -> String {
     html
 }
 
-fn generate_report_html(
-    site: &SiteInfo,
-    timestamp_human: &str,
-    wp_before: &str,
-    wp_after: &str,
-    backup_status: &str,
-    cache_status: &str,
-    plugins_before_json: &str,
-    plugins_after_json: &str,
-    themes_before_json: &str,
-    themes_after_json: &str,
-    plugin_failures: &[String],
-    theme_failures: &[String],
-) -> String {
+fn generate_report_html(site: &SiteInfo, timestamp_human: &str, summary: &RunSummary) -> String {
+    let RunSummary {
+        wp_version_before: wp_before,
+        wp_version_after: wp_after,
+        backup_status,
+        cache_status,
+        plugin_failures,
+        theme_failures,
+        plugins_before_json,
+        plugins_after_json,
+        themes_before_json,
+        themes_after_json,
+    } = summary;
     let plugin_changes = compute_changes(plugins_before_json, plugins_after_json);
     let theme_changes = compute_changes(themes_before_json, themes_after_json);
     let plugin_changes_html = render_changes_html(&plugin_changes);
@@ -420,20 +420,19 @@ fn generate_report_html(
     )
 }
 
-fn generate_email_text(
-    site: &SiteInfo,
-    timestamp_human: &str,
-    wp_before: &str,
-    wp_after: &str,
-    backup_status: &str,
-    cache_status: &str,
-    plugins_before_json: &str,
-    plugins_after_json: &str,
-    themes_before_json: &str,
-    themes_after_json: &str,
-    plugin_failures: &[String],
-    theme_failures: &[String],
-) -> String {
+fn generate_email_text(site: &SiteInfo, timestamp_human: &str, summary: &RunSummary) -> String {
+    let RunSummary {
+        wp_version_before: wp_before,
+        wp_version_after: wp_after,
+        backup_status,
+        cache_status,
+        plugin_failures,
+        theme_failures,
+        plugins_before_json,
+        plugins_after_json,
+        themes_before_json,
+        themes_after_json,
+    } = summary;
     let plugin_changes = compute_changes(plugins_before_json, plugins_after_json);
     let theme_changes = compute_changes(themes_before_json, themes_after_json);
     let subject = format!(
@@ -499,43 +498,27 @@ fn generate_email_text(
 }
 
 // ─────────────────────────────────────────────
-// Maintenance context
+// Progress: the live log in the UI and the log file
 // ─────────────────────────────────────────────
 
-struct Context {
-    site: SiteInfo,
+/// Sends each log line to the UI as a `LogEvent` and appends it to the run's
+/// log file.
+struct ChannelLog {
     on_event: Channel<LogEvent>,
-    cancel_flag: Arc<AtomicBool>,
     log_file: File,
     step: u32,
     step_total: u32,
-    timestamp_human: String,
-    base_dir: PathBuf,
-    // Accumulated state
-    wp_version_before: String,
-    wp_version_after: String,
-    backup_status: String,
-    cache_status: String,
-    plugin_failures: Vec<String>,
-    theme_failures: Vec<String>,
-    plugins_before_json: String,
-    plugins_after_json: String,
-    themes_before_json: String,
-    themes_after_json: String,
 }
 
-impl Context {
+impl RunObserver for ChannelLog {
+    fn step(&mut self, label: &str) {
+        self.step += 1;
+        let message = format!("[{}/{}] {}", self.step, self.step_total, label);
+        self.log(LogLevel::Info, &message);
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let event = LogEvent {
-            timestamp: ts.clone(),
-            level: level.clone(),
-            message: message.to_string(),
-            step_index: self.step,
-            step_total: self.step_total,
-        };
-        let _ = self.on_event.send(event);
-
         let level_str = match &level {
             LogLevel::Info => "INFO",
             LogLevel::Warning => "WARN",
@@ -543,27 +526,22 @@ impl Context {
             LogLevel::Success => "OK",
         };
         let _ = writeln!(self.log_file, "[{}] [{}] {}", ts, level_str, message);
-    }
-
-    fn check_cancel(&self) -> Result<(), String> {
-        if self.cancel_flag.load(Ordering::Relaxed) {
-            Err("Maintenance annulée par l'utilisateur.".into())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn advance_step(&mut self, label: &str) -> Result<(), String> {
-        self.step += 1;
-        self.check_cancel()?;
-        self.log(LogLevel::Info, &format!("[{}/{}] {}", self.step, self.step_total, label));
-        Ok(())
+        let _ = self.on_event.send(LogEvent {
+            timestamp: ts,
+            level,
+            message: message.to_string(),
+            step_index: self.step,
+            step_total: self.step_total,
+        });
     }
 }
 
 // ─────────────────────────────────────────────
 // Main entry point (called from spawn_blocking)
 // ─────────────────────────────────────────────
+
+/// The 13 remote Steps of the Maintenance run, then the Report and the Mail draft.
+const STEP_TOTAL: u32 = 15;
 
 pub fn run_maintenance_sync(
     site: SiteInfo,
@@ -590,404 +568,72 @@ pub fn run_maintenance_sync(
     let log_file = File::create(&log_path)
         .map_err(|e| format!("Impossible de créer le fichier de log : {}", e))?;
 
-    let mut ctx = Context {
-        site,
-        on_event,
-        cancel_flag,
-        log_file,
-        step: 0,
-        step_total: 15,
-        timestamp_human,
-        base_dir,
-        wp_version_before: String::new(),
-        wp_version_after: String::new(),
-        backup_status: "UNKNOWN".into(),
-        cache_status: "UNKNOWN".into(),
-        plugin_failures: Vec::new(),
-        theme_failures: Vec::new(),
-        plugins_before_json: String::new(),
-        plugins_after_json: String::new(),
-        themes_before_json: String::new(),
-        themes_after_json: String::new(),
-    };
-
-    ctx.log(
+    let mut progress = ChannelLog { on_event, log_file, step: 0, step_total: STEP_TOTAL };
+    progress.log(
         LogLevel::Info,
-        &format!(
-            "Démarrage de la maintenance pour {} ({})",
-            ctx.site.name, ctx.site.id
-        ),
+        &format!("Démarrage de la maintenance pour {} ({})", site.name, site.id),
     );
 
-    // ── Step 1: SSH connectivity ──────────────────────────
-    ctx.advance_step("Vérification de la connexion SSH")?;
-    ctx.log(
-        LogLevel::Info,
-        &format!("Connexion à {}@{}:{}", ctx.site.user, ctx.site.host, ctx.site.port),
-    );
+    let mut remote = SshWp::new(site.clone());
+    let summary = run::execute(&site, &mut remote, &mut progress, &cancel_flag)?;
 
-    let sess = connect(&ctx.site).map_err(|e| {
-        ctx.log(LogLevel::Error, &format!("Échec de connexion SSH : {}", e));
-        e
-    })?;
-
-    let (probe_out, _) = exec_remote(&sess, "echo CONNECTED").map_err(|e| {
-        ctx.log(LogLevel::Error, &format!("Échec du test SSH : {}", e));
-        e
-    })?;
-    if !probe_out.trim().ends_with("CONNECTED") {
-        let msg = format!("Réponse SSH inattendue : {:?}", probe_out.trim());
-        ctx.log(LogLevel::Error, &msg);
-        return Err(msg);
-    }
-    ctx.log(LogLevel::Success, "Connexion SSH OK");
-
-    // ── Step 2: Check WP + WP-CLI ────────────────────────
-    ctx.advance_step("Vérification de WordPress et WP-CLI")?;
-    let wp_check_cmd = build_wp_cmd(&ctx.site, "core version");
-    let (wp_out, status) = exec_remote(&sess, &wp_check_cmd).map_err(|e| {
-        ctx.log(LogLevel::Error, &format!("Erreur WP-CLI : {}", e));
-        e
-    })?;
-    if status != 0 {
-        let msg = format!(
-            "WP-CLI inaccessible ou WordPress absent (code {})",
-            status
-        );
-        ctx.log(LogLevel::Error, &msg);
-        return Err(msg);
-    }
-    let wp_detected = wp_out.trim().lines().last().unwrap_or("?").to_string();
-    ctx.log(LogLevel::Success, &format!("WordPress détecté : version {}", wp_detected));
-
-    // ── Step 3: Collect BEFORE state ─────────────────────
-    ctx.advance_step("Collecte de l'état initial (BEFORE)")?;
-    {
-        let cmd = build_wp_cmd(&ctx.site, "core version");
-        let (out, _) = exec_remote(&sess, &cmd)?;
-        ctx.wp_version_before = out.trim().lines().last().unwrap_or("").to_string();
-    }
-    {
-        let cmd = build_wp_cmd(&ctx.site, "plugin list --format=json");
-        let (out, _) = exec_remote(&sess, &cmd)?;
-        ctx.plugins_before_json = out.trim().to_string();
-        let plugins_before_path = ctx
-            .base_dir
-            .join("reports")
-            .join(format!("{}_{}_plugins_before.json", timestamp, ctx.site.id));
-        fs::write(&plugins_before_path, &ctx.plugins_before_json).ok();
-    }
-    {
-        let cmd = build_wp_cmd(&ctx.site, "theme list --format=json");
-        let (out, _) = exec_remote(&sess, &cmd)?;
-        ctx.themes_before_json = out.trim().to_string();
-        let themes_before_path = ctx
-            .base_dir
-            .join("reports")
-            .join(format!("{}_{}_themes_before.json", timestamp, ctx.site.id));
-        fs::write(&themes_before_path, &ctx.themes_before_json).ok();
-    }
-    ctx.log(
-        LogLevel::Success,
-        &format!("État BEFORE collecté — WP {}", ctx.wp_version_before),
-    );
-
-    // ── Step 4: Backup ───────────────────────────────────
-    ctx.advance_step("Sauvegarde UpdraftPlus")?;
-    if !ctx.site.backup_enabled {
-        ctx.backup_status = "SKIPPED".into();
-        ctx.log(LogLevel::Info, "Sauvegarde désactivée pour ce site");
-    } else {
-        let check_cmd = build_wp_cmd(&ctx.site, "plugin is-installed updraftplus");
-        let (_, status) = exec_remote(&sess, &check_cmd).unwrap_or(("".into(), 1));
-        if status != 0 {
-            ctx.backup_status = "SKIPPED (plugin manquant)".into();
-            ctx.log(LogLevel::Warning, "UpdraftPlus non installé, sauvegarde ignorée");
-        } else {
-            ctx.log(LogLevel::Info, "Lancement de la sauvegarde UpdraftPlus…");
-            let backup_cmd = build_wp_cmd(&ctx.site, "updraftplus backup");
-            match exec_remote(&sess, &backup_cmd) {
-                Ok((_, 0)) => {
-                    ctx.backup_status = "OK".into();
-                    ctx.log(LogLevel::Success, "Sauvegarde terminée avec succès");
-                }
-                Ok((out, code)) => {
-                    ctx.backup_status = "FAILED".into();
-                    ctx.log(
-                        LogLevel::Warning,
-                        &format!("Sauvegarde échouée (code {}) : {}", code, out.trim()),
-                    );
-                }
-                Err(e) => {
-                    ctx.backup_status = "FAILED".into();
-                    ctx.log(LogLevel::Warning, &format!("Sauvegarde échouée : {}", e));
-                }
-            }
-        }
+    for (kind, json) in [
+        ("plugins_before", &summary.plugins_before_json),
+        ("themes_before", &summary.themes_before_json),
+        ("plugins_after", &summary.plugins_after_json),
+        ("themes_after", &summary.themes_after_json),
+    ] {
+        let path = report_dir.join(format!("{}_{}_{}.json", timestamp, site.id, kind));
+        fs::write(&path, json).ok();
     }
 
-    // ── Step 5: Core update ───────────────────────────────
-    {
-        ctx.advance_step("Mise à jour du cœur WordPress")?;
-        let cmd = build_wp_cmd(&ctx.site, "core update");
-        match exec_remote(&sess, &cmd) {
-            Ok((out, 0)) => {
-                let last_line = out.trim().lines().last().unwrap_or("OK");
-                ctx.log(LogLevel::Success, &format!("Mise à jour du cœur WordPress — {}", last_line));
-            }
-            Ok((out, code)) => {
-                let last_line = out.trim().lines().last().unwrap_or("(pas de sortie)");
-                ctx.log(LogLevel::Warning, &format!("Mise à jour du cœur WordPress — code {} : {}", code, last_line));
-            }
-            Err(e) => {
-                ctx.log(LogLevel::Warning, &format!("Mise à jour du cœur WordPress — erreur : {}", e));
-            }
-        }
-    }
-
-    // ── Step 6: Plugin updates (un par un pour éviter l'arrêt sur erreur) ──
-    ctx.advance_step("Mise à jour des plugins")?;
-    {
-        let cmd = build_wp_cmd(&ctx.site, "plugin list --update=available --field=name");
-        match exec_remote(&sess, &cmd) {
-            Ok((out, _)) => {
-                let plugins: Vec<String> = out
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(String::from)
-                    .collect();
-                if plugins.is_empty() {
-                    ctx.log(LogLevel::Success, "Mise à jour des plugins — aucun plugin à mettre à jour");
-                } else {
-                    for plugin in &plugins {
-                        let cmd = build_wp_cmd(&ctx.site, &format!("plugin update {}", plugin));
-                        match exec_remote(&sess, &cmd) {
-                            Ok((out, 0)) => {
-                                let last_line = out.trim().lines().last().unwrap_or("OK");
-                                ctx.log(LogLevel::Success, &format!("Plugin {} — {}", plugin, last_line));
-                            }
-                            Ok((out, code)) => {
-                                let last_line = out.trim().lines().last().unwrap_or("(pas de sortie)");
-                                ctx.log(LogLevel::Warning, &format!("Plugin {} — code {} : {}", plugin, code, last_line));
-                            }
-                            Err(e) => {
-                                ctx.log(LogLevel::Warning, &format!("Plugin {} — erreur : {}", plugin, e));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                ctx.log(LogLevel::Warning, &format!("Mise à jour des plugins — impossible de lister les plugins : {}", e));
-            }
-        }
-    }
-
-    // ── Steps 7-10: Themes + translations ────────────────
-    let post_plugin_steps = [
-        ("Mise à jour des thèmes", "theme update --all"),
-        ("Mise à jour des traductions (cœur)", "language core update"),
-        ("Mise à jour des traductions (plugins)", "language plugin update --all"),
-        ("Mise à jour des traductions (thèmes)", "language theme update --all"),
-    ];
-
-    for (label, subcommand) in &post_plugin_steps {
-        ctx.advance_step(label)?;
-        let cmd = build_wp_cmd(&ctx.site, subcommand);
-        match exec_remote(&sess, &cmd) {
-            Ok((out, 0)) => {
-                let last_line = out.trim().lines().last().unwrap_or("OK");
-                ctx.log(LogLevel::Success, &format!("{} — {}", label, last_line));
-            }
-            Ok((out, code)) => {
-                let last_line = out.trim().lines().last().unwrap_or("(pas de sortie)");
-                ctx.log(
-                    LogLevel::Warning,
-                    &format!("{} — code {} : {}", label, code, last_line),
-                );
-            }
-            Err(e) => {
-                ctx.log(LogLevel::Warning, &format!("{} — erreur : {}", label, e));
-            }
-        }
-    }
-
-    // ── Step 11: Detect failures ─────────────────────────
-    ctx.advance_step("Détection des mises à jour échouées")?;
-    {
-        let cmd = build_wp_cmd(&ctx.site, "plugin list --update=available --field=name");
-        if let Ok((out, _)) = exec_remote(&sess, &cmd) {
-            ctx.plugin_failures = out
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect();
-        }
-    }
-    {
-        let cmd = build_wp_cmd(&ctx.site, "theme list --update=available --field=name");
-        if let Ok((out, _)) = exec_remote(&sess, &cmd) {
-            ctx.theme_failures = out
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect();
-        }
-    }
-    if ctx.plugin_failures.is_empty() && ctx.theme_failures.is_empty() {
-        ctx.log(LogLevel::Success, "Aucune mise à jour échouée");
-    } else {
-        if !ctx.plugin_failures.is_empty() {
-            ctx.log(
-                LogLevel::Warning,
-                &format!("Plugins non mis à jour : {}", ctx.plugin_failures.join(", ")),
-            );
-        }
-        if !ctx.theme_failures.is_empty() {
-            ctx.log(
-                LogLevel::Warning,
-                &format!("Thèmes non mis à jour : {}", ctx.theme_failures.join(", ")),
-            );
-        }
-    }
-
-    // ── Step 12: Clear cache ─────────────────────────────
-    ctx.advance_step("Purge du cache WP Rocket")?;
-    if !ctx.site.cache_clear_enabled {
-        ctx.cache_status = "SKIPPED".into();
-        ctx.log(LogLevel::Info, "Purge du cache désactivée pour ce site");
-    } else {
-        let check_cmd = build_wp_cmd(&ctx.site, "plugin is-installed wp-rocket");
-        let (_, status) = exec_remote(&sess, &check_cmd).unwrap_or(("".into(), 1));
-        if status != 0 {
-            ctx.cache_status = "SKIPPED (plugin manquant)".into();
-            ctx.log(LogLevel::Warning, "WP Rocket non installé, purge ignorée");
-        } else {
-            ctx.log(LogLevel::Info, "Purge du cache WP Rocket…");
-            let cache_cmd = build_wp_cmd(&ctx.site, "rocket clean --confirm");
-            match exec_remote(&sess, &cache_cmd) {
-                Ok((_, 0)) => {
-                    ctx.cache_status = "OK".into();
-                    ctx.log(LogLevel::Success, "Cache purgé avec succès");
-                }
-                Ok((out, code)) => {
-                    ctx.cache_status = "FAILED".into();
-                    ctx.log(
-                        LogLevel::Warning,
-                        &format!("Purge échouée (code {}) : {}", code, out.trim()),
-                    );
-                }
-                Err(e) => {
-                    ctx.cache_status = "FAILED".into();
-                    ctx.log(LogLevel::Warning, &format!("Purge échouée : {}", e));
-                }
-            }
-        }
-    }
-
-    // ── Step 13: Collect AFTER state ─────────────────────
-    ctx.advance_step("Collecte de l'état final (AFTER)")?;
-    {
-        let cmd = build_wp_cmd(&ctx.site, "core version");
-        let (out, _) = exec_remote(&sess, &cmd)?;
-        ctx.wp_version_after = out.trim().lines().last().unwrap_or("").to_string();
-    }
-    {
-        let cmd = build_wp_cmd(&ctx.site, "plugin list --format=json");
-        let (out, _) = exec_remote(&sess, &cmd)?;
-        ctx.plugins_after_json = out.trim().to_string();
-        let path = ctx
-            .base_dir
-            .join("reports")
-            .join(format!("{}_{}_plugins_after.json", timestamp, ctx.site.id));
-        fs::write(&path, &ctx.plugins_after_json).ok();
-    }
-    {
-        let cmd = build_wp_cmd(&ctx.site, "theme list --format=json");
-        let (out, _) = exec_remote(&sess, &cmd)?;
-        ctx.themes_after_json = out.trim().to_string();
-        let path = ctx
-            .base_dir
-            .join("reports")
-            .join(format!("{}_{}_themes_after.json", timestamp, ctx.site.id));
-        fs::write(&path, &ctx.themes_after_json).ok();
-    }
-    ctx.log(
-        LogLevel::Success,
-        &format!("État AFTER collecté — WP {}", ctx.wp_version_after),
-    );
-
-    // ── Step 14: Generate HTML report ────────────────────
-    ctx.advance_step("Génération du rapport HTML")?;
-    let report_html = generate_report_html(
-        &ctx.site,
-        &ctx.timestamp_human,
-        &ctx.wp_version_before,
-        &ctx.wp_version_after,
-        &ctx.backup_status,
-        &ctx.cache_status,
-        &ctx.plugins_before_json,
-        &ctx.plugins_after_json,
-        &ctx.themes_before_json,
-        &ctx.themes_after_json,
-        &ctx.plugin_failures,
-        &ctx.theme_failures,
-    );
+    check_cancel(&cancel_flag)?;
+    progress.step("Génération du rapport HTML");
+    let report_html = generate_report_html(&site, &timestamp_human, &summary);
     fs::write(&report_path, &report_html)
         .map_err(|e| format!("Impossible d'écrire le rapport HTML : {}", e))?;
-    ctx.log(
+    progress.log(
         LogLevel::Success,
         &format!("Rapport HTML généré : {}", report_path.display()),
     );
 
-    // ── Step 15: Generate email draft ────────────────────
-    ctx.advance_step("Génération du brouillon email")?;
-    let email_text = generate_email_text(
-        &ctx.site,
-        &ctx.timestamp_human,
-        &ctx.wp_version_before,
-        &ctx.wp_version_after,
-        &ctx.backup_status,
-        &ctx.cache_status,
-        &ctx.plugins_before_json,
-        &ctx.plugins_after_json,
-        &ctx.themes_before_json,
-        &ctx.themes_after_json,
-        &ctx.plugin_failures,
-        &ctx.theme_failures,
-    );
+    check_cancel(&cancel_flag)?;
+    progress.step("Génération du brouillon email");
+    let email_text = generate_email_text(&site, &timestamp_human, &summary);
     fs::write(&mail_path, &email_text)
         .map_err(|e| format!("Impossible d'écrire le brouillon email : {}", e))?;
-    ctx.log(
+    progress.log(
         LogLevel::Success,
         &format!("Brouillon email généré : {}", mail_path.display()),
     );
 
-    ctx.log(
+    progress.log(
         LogLevel::Success,
-        &format!(
-            "Maintenance de {} terminée avec succès !",
-            ctx.site.name
-        ),
+        &format!("Maintenance de {} terminée avec succès !", site.name),
     );
 
     Ok(MaintenanceResult {
-        site_id: ctx.site.id.clone(),
+        site_id: site.id.clone(),
         timestamp,
         success: true,
-        backup_status: ctx.backup_status,
-        cache_status: ctx.cache_status,
-        wp_version_before: ctx.wp_version_before,
-        wp_version_after: ctx.wp_version_after,
-        plugin_failures: ctx.plugin_failures,
-        theme_failures: ctx.theme_failures,
+        backup_status: summary.backup_status,
+        cache_status: summary.cache_status,
+        wp_version_before: summary.wp_version_before,
+        wp_version_after: summary.wp_version_after,
+        plugin_failures: summary.plugin_failures,
+        theme_failures: summary.theme_failures,
         log_path: log_path.to_string_lossy().to_string(),
         report_path: report_path.to_string_lossy().to_string(),
         mail_path: mail_path.to_string_lossy().to_string(),
     })
+}
+
+fn check_cancel(cancel_flag: &AtomicBool) -> Result<(), String> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        Err(run::CANCELLED.into())
+    } else {
+        Ok(())
+    }
 }
 
 // ─────────────────────────────────────────────
