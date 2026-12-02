@@ -78,8 +78,13 @@ export function ExecutionView({
               Annuler
             </button>
           )}
-          {currentRun.status === "success" && (
-            <span className="execution-badge success-badge">✓ Succès</span>
+          {currentRun.status === "succeeded" && (
+            <span className="execution-badge succeeded-badge">✓ Succès</span>
+          )}
+          {currentRun.status === "warnings" && (
+            <span className="execution-badge warnings-badge">
+              ⚠ Succès avec avertissements
+            </span>
           )}
           {currentRun.status === "failed" && (
             <span className="execution-badge failed-badge">✗ Échec</span>
@@ -108,18 +113,32 @@ export function ExecutionView({
       )}
 
       {/* Result banners */}
-      {currentRun.status === "success" && (
-        <div className="result-banner result-banner--success">
+      {currentRun.status === "succeeded" && (
+        <div className="result-banner result-banner--succeeded">
           {isDryRun
             ? "✓ Dry run terminé — aucune modification envoyée"
             : "✓ Maintenance terminée avec succès"}
         </div>
       )}
+      {currentRun.status === "warnings" && (
+        <div className="result-banner result-banner--warnings">
+          {isDryRun
+            ? "⚠ Dry run terminé avec des avertissements — aucune modification envoyée"
+            : "⚠ Maintenance terminée avec des avertissements"}
+          <ul className="result-banner-warnings">
+            {currentRun.warnings.map((warning, i) => (
+              <li key={i}>{warning}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {currentRun.status === "failed" && (
         <div className="result-banner result-banner--failed">
-          {isDryRun
-            ? "✗ Le dry run a échoué — consultez les logs ci-dessous"
-            : "✗ La maintenance a échoué — consultez les logs ci-dessous"}
+          {isDryRun ? "✗ Le dry run a échoué" : "✗ La maintenance a échoué"}
+          {currentRun.failedStep
+            ? ` à l'étape « ${currentRun.failedStep} »`
+            : " avant de démarrer"}
+          {" — consultez les logs ci-dessous"}
         </div>
       )}
       {currentRun.status === "cancelled" && (
@@ -160,7 +179,8 @@ function ProgressBar({
       <div
         className={[
           "progress-bar-fill",
-          status === "success" ? "progress-bar-fill--success" : "",
+          status === "succeeded" ? "progress-bar-fill--succeeded" : "",
+          status === "warnings" ? "progress-bar-fill--warnings" : "",
           status === "failed" ? "progress-bar-fill--failed" : "",
         ]
           .filter(Boolean)

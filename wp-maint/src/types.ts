@@ -26,23 +26,51 @@ export interface LogEvent {
   step_total: number;
 }
 
-export type RunStatus = "running" | "success" | "failed" | "cancelled";
+/** A run in progress, or the Outcome it ended with. */
+export type RunStatus =
+  | "running"
+  | "succeeded"
+  | "warnings"
+  | "failed"
+  | "cancelled";
 
 export interface RunState {
   siteId: string;
   siteName: string;
   mode: "dry-run" | "maintenance";
   status: RunStatus;
+  /** The Step a failed run stopped at; null when it could not even start. */
+  failedStep: string | null;
+  warnings: string[];
   logs: LogEvent[];
   stepIndex: number;
   stepTotal: number;
   startedAt: string;
 }
 
+/** Mirrors `run::RunSummary`: what the remote Steps found and did. */
+export interface RunSummary {
+  wp_version_before: string;
+  wp_version_after: string;
+  backup_status: string;
+  cache_status: string;
+  plugin_failures: string[];
+  theme_failures: string[];
+  plugins_before_json: string;
+  plugins_after_json: string;
+  themes_before_json: string;
+  themes_after_json: string;
+}
+
+/** Mirrors `run::Outcome`: how a Maintenance run or a Dry run ended. */
+export type Outcome<S = RunSummary> =
+  | { kind: "succeeded"; summary: S; warnings: string[] }
+  | { kind: "failed"; step: string; reason: string; summary: RunSummary }
+  | { kind: "cancelled"; step: string };
+
 export interface MaintenanceResult {
   site_id: string;
   timestamp: string;
-  success: boolean;
   backup_status: string;
   cache_status: string;
   wp_version_before: string;

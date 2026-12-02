@@ -12,6 +12,7 @@ import type {
   RunRecord,
   LogEvent,
   MaintenanceResult,
+  Outcome,
 } from "./types";
 import "./App.css";
 
@@ -41,12 +42,35 @@ function App() {
 
   // ── Runs (live maintenance and Dry run) ────────────────
 
-  function setRunStatus(siteId: string, status: RunState["status"]) {
+  function updateRun(siteId: string, ended: Partial<RunState>) {
     setRuns((prev) => {
       const existing = prev[siteId];
       if (!existing) return prev;
-      return { ...prev, [siteId]: { ...existing, status } };
+      return { ...prev, [siteId]: { ...existing, ...ended } };
     });
+  }
+
+  /** Show how a run ended, from its Outcome alone. */
+  function endRun(siteId: string, outcome: Outcome<unknown>) {
+    switch (outcome.kind) {
+      case "succeeded":
+        updateRun(siteId, {
+          status: outcome.warnings.length > 0 ? "warnings" : "succeeded",
+          warnings: outcome.warnings,
+        });
+        break;
+      case "failed":
+        updateRun(siteId, { status: "failed", failedStep: outcome.step });
+        break;
+      case "cancelled":
+        updateRun(siteId, { status: "cancelled" });
+        break;
+    }
+  }
+
+  /** The command was rejected before any Step ran (unknown Site, no log file…). */
+  function runNotStarted(siteId: string) {
+    updateRun(siteId, { status: "failed", failedStep: null });
   }
 
   /** Show a new run in the Execution screen and stream its log events into it. */
@@ -56,6 +80,8 @@ function App() {
       siteName,
       mode,
       status: "running",
+      failedStep: null,
+      warnings: [],
       logs: [],
       stepIndex: 0,
       // The real total comes from the plan, inside the first log event.
@@ -85,41 +111,35 @@ function App() {
     return onEvent;
   }
 
-  function failedOrCancelled(err: unknown): RunState["status"] {
-    return String(err).includes("annulée") ? "cancelled" : "failed";
-  }
-
   async function handleDryRun(siteId: string, siteName: string) {
     const onEvent = startRun(siteId, siteName, "dry-run");
     try {
-      await invoke("dry_run", { siteId, onEvent });
-      setRunStatus(siteId, "success");
-    } catch (err) {
-      setRunStatus(siteId, failedOrCancelled(err));
+      endRun(siteId, await invoke<Outcome>("dry_run", { siteId, onEvent }));
+    } catch {
+      runNotStarted(siteId);
     }
   }
 
   async function handleRunMaintenance(siteId: string, siteName: string) {
     const onEvent = startRun(siteId, siteName, "maintenance");
+    let outcome: Outcome<MaintenanceResult>;
     try {
-      const result = await invoke<MaintenanceResult>("run_maintenance", {
+      outcome = await invoke<Outcome<MaintenanceResult>>("run_maintenance", {
         siteId,
         onEvent,
       });
-      setRunStatus(siteId, result.success ? "success" : "failed");
-      updateRunHistory(siteId, {
-        timestamp: result.timestamp,
-        success: result.success,
-      });
-      // Auto-navigate to report screen on success
-      if (result.success && result.report_path) {
-        setLastReportPath(result.report_path);
-        if (result.mail_path) setLastMailPath(result.mail_path);
-        setActiveView("report");
-      }
-    } catch (err) {
-      setRunStatus(siteId, failedOrCancelled(err));
+    } catch {
+      runNotStarted(siteId);
+      return;
     }
+    endRun(siteId, outcome);
+    if (outcome.kind !== "succeeded") return;
+    const result = outcome.summary;
+    updateRunHistory(siteId, { timestamp: result.timestamp, success: true });
+    // Auto-navigate to the Report of a succeeded run
+    setLastReportPath(result.report_path);
+    setLastMailPath(result.mail_path);
+    setActiveView("report");
   }
 
   async function handleCancelMaintenance(siteId: string) {

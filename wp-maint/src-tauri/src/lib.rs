@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maintenance::{LogEvent, MailDraft, MaintenanceResult, ReportInfo, RunRecord};
+use run::Outcome;
 use sites::SiteInfo;
 use tauri::ipc::Channel;
 use tauri_plugin_notification::NotificationExt;
@@ -70,28 +71,35 @@ async fn dry_run(
     site_id: String,
     on_event: Channel<LogEvent>,
     state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    let sites = sites::parse_sites_conf()?;
-    let site = sites
+) -> Result<Outcome, String> {
+    let site = find_site(&site_id)?;
+    let cancel_flag = register_cancel_flag(&state, &site_id);
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        maintenance::dry_run_sync(site, on_event, cancel_flag)
+    })
+    .await;
+
+    // Removed even when the task itself failed, so the Site can run again.
+    state.cancel_flags.lock().unwrap().remove(&site_id);
+    outcome.map_err(|e| format!("Tâche interrompue : {:?}", e))
+}
+
+fn find_site(site_id: &str) -> Result<SiteInfo, String> {
+    sites::parse_sites_conf()?
         .into_iter()
         .find(|s| s.id == site_id)
-        .ok_or_else(|| format!("Site '{}' introuvable.", site_id))?;
+        .ok_or_else(|| format!("Site '{}' introuvable.", site_id))
+}
 
+fn register_cancel_flag(state: &AppState, site_id: &str) -> Arc<AtomicBool> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     state
         .cancel_flags
         .lock()
         .unwrap()
-        .insert(site_id.clone(), cancel_flag.clone());
-
-    let result = tokio::task::spawn_blocking(move || {
-        maintenance::dry_run_sync(site, on_event, cancel_flag)
-    })
-    .await
-    .map_err(|e| format!("Tâche interrompue : {:?}", e));
-
-    state.cancel_flags.lock().unwrap().remove(&site_id);
-    result?
+        .insert(site_id.to_string(), cancel_flag.clone());
+    cancel_flag
 }
 
 // ─────────────────────────────────────────────
@@ -104,61 +112,32 @@ async fn run_maintenance(
     on_event: Channel<LogEvent>,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<MaintenanceResult, String> {
-    let sites = sites::parse_sites_conf()?;
-    let site = sites
-        .into_iter()
-        .find(|s| s.id == site_id)
-        .ok_or_else(|| format!("Site '{}' introuvable.", site_id))?;
-
+) -> Result<Outcome<MaintenanceResult>, String> {
+    let site = find_site(&site_id)?;
     let site_name = site.name.clone();
-    let site_id_clone = site_id.clone();
+    let cancel_flag = register_cancel_flag(&state, &site_id);
 
-    // Register cancel flag
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        state
-            .cancel_flags
-            .lock()
-            .unwrap()
-            .insert(site_id.clone(), cancel_flag.clone());
-    }
-
-    let result = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         maintenance::run_maintenance_sync(site, on_event, cancel_flag)
     })
-    .await
-    .map_err(|e| format!("Tâche interrompue : {:?}", e))?;
+    .await;
 
-    // Remove cancel flag
-    state.cancel_flags.lock().unwrap().remove(&site_id_clone);
+    // Removed even when the task itself failed, so the Site can run again.
+    state.cancel_flags.lock().unwrap().remove(&site_id);
+    let outcome = outcome.map_err(|e| format!("Tâche interrompue : {:?}", e))??;
 
-    let result = result?;
-
-    // Persist run record
-    maintenance::save_run_record(&site_id_clone, &result).ok();
-
-    // macOS notification
-    if result.success {
-        let _ = app
-            .notification()
-            .builder()
-            .title("WP Maint — Succès")
-            .body(&format!(
-                "Maintenance de {} terminée avec succès.",
-                site_name
-            ))
-            .show();
-    } else {
-        let _ = app
-            .notification()
-            .builder()
-            .title("WP Maint — Échec")
-            .body(&format!("Maintenance de {} a échoué.", site_name))
-            .show();
+    if let Outcome::Succeeded { summary, .. } = &outcome {
+        let record = RunRecord {
+            timestamp: summary.timestamp.clone(),
+            success: true,
+        };
+        maintenance::save_run_record(&site_id, record).ok();
     }
 
-    Ok(result)
+    let (title, body) = outcome.notification(&site_name);
+    let _ = app.notification().builder().title(&title).body(&body).show();
+
+    Ok(outcome)
 }
 
 #[tauri::command]

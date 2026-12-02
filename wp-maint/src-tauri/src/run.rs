@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::Serialize;
+
 use crate::maintenance::LogLevel;
 use crate::sites::SiteInfo;
 
@@ -32,7 +34,7 @@ pub trait RunObserver {
 }
 
 /// What the remote Steps found and did, for the Report and the Mail draft.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct RunSummary {
     pub wp_version_before: String,
     pub wp_version_after: String,
@@ -46,7 +48,68 @@ pub struct RunSummary {
     pub themes_after_json: String,
 }
 
-pub const CANCELLED: &str = "Maintenance annulée par l'utilisateur.";
+/// How a Maintenance run or a Dry run ended, sent as is across the Tauri seam
+/// (`kind`: `succeeded`, `failed` or `cancelled`). `S` is what a succeeded
+/// run hands over: the `RunSummary` here, the Report and Mail draft paths
+/// once `maintenance.rs` has written them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Outcome<S = RunSummary> {
+    /// The run went through. Each Warning is a non-blocking problem: a plugin
+    /// or theme left un-updated, a missing backup or cache plugin, a failed
+    /// cache purge.
+    Succeeded { summary: S, warnings: Vec<String> },
+    /// The run stopped at `step` because of `reason`. `summary` holds what
+    /// the Steps before it collected.
+    Failed {
+        step: String,
+        reason: String,
+        summary: RunSummary,
+    },
+    /// The user cancelled; `step` is the Step that did not complete.
+    Cancelled { step: String },
+}
+
+impl<S> Outcome<S> {
+    /// Title and body of the macOS notification for this Outcome.
+    pub fn notification(&self, site_name: &str) -> (String, String) {
+        let (title, body) = match self {
+            Outcome::Succeeded { warnings, .. } if warnings.is_empty() => (
+                "Succès".to_string(),
+                format!("Maintenance de {} terminée avec succès.", site_name),
+            ),
+            Outcome::Succeeded { warnings, .. } => (
+                "Succès avec avertissements".to_string(),
+                format!(
+                    "Maintenance de {} terminée avec {} avertissement(s).",
+                    site_name,
+                    warnings.len()
+                ),
+            ),
+            Outcome::Failed { step, reason, .. } => (
+                format!("Échec à l'étape {}", step),
+                format!("Maintenance de {} : {}", site_name, reason),
+            ),
+            Outcome::Cancelled { step } => (
+                "Annulée".to_string(),
+                format!("Maintenance de {} annulée à l'étape {}.", site_name, step),
+            ),
+        };
+        (format!("WP Maint — {}", title), body)
+    }
+}
+
+/// Why the Steps stopped before the end of the plan.
+enum Stop {
+    Failed(String),
+    Cancelled,
+}
+
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Stop::Failed(reason)
+    }
+}
 
 /// Whether a run changes the Site (`Live`) or only reads it (`DryRun`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,15 +216,15 @@ pub fn step_total(mode: Mode) -> usize {
 
 /// Run the remote Steps of a maintenance on `site`, in order.
 ///
-/// Stops with `Err` when a fatal Step fails (connection, WP-CLI check,
-/// BEFORE/AFTER state, an enabled Backup) or when `cancel` is set before a Step
-/// starts or before the next plugin update.
+/// Ends `Failed` when a fatal Step fails (connection, WP-CLI check,
+/// BEFORE/AFTER state, an enabled Backup) and `Cancelled` when `cancel` is set
+/// before a Step starts or before the next plugin update.
 pub fn execute(
     site: &SiteInfo,
     remote: &mut dyn RemoteWp,
     observer: &mut dyn RunObserver,
     cancel: &AtomicBool,
-) -> Result<RunSummary, String> {
+) -> Outcome {
     run(Mode::Live, site, remote, observer, cancel)
 }
 
@@ -173,8 +236,8 @@ pub fn dry_run(
     remote: &mut dyn RemoteWp,
     observer: &mut dyn RunObserver,
     cancel: &AtomicBool,
-) -> Result<(), String> {
-    run(Mode::DryRun, site, remote, observer, cancel).map(|_| ())
+) -> Outcome {
+    run(Mode::DryRun, site, remote, observer, cancel)
 }
 
 fn run(
@@ -183,7 +246,7 @@ fn run(
     remote: &mut dyn RemoteWp,
     observer: &mut dyn RunObserver,
     cancel: &AtomicBool,
-) -> Result<RunSummary, String> {
+) -> Outcome {
     let mut run = Run {
         mode,
         site,
@@ -192,12 +255,25 @@ fn run(
         cancel,
         current: PLAN[0],
         summary: RunSummary::default(),
+        warnings: Vec::new(),
     };
-    for step in steps(mode) {
+    let walked = steps(mode).try_for_each(|step| {
         run.step(step)?;
-        run.perform(step)?;
+        run.perform(step)
+    });
+    let step = run.current.label().to_string();
+    match walked {
+        Ok(()) => Outcome::Succeeded {
+            summary: run.summary,
+            warnings: run.warnings,
+        },
+        Err(Stop::Failed(reason)) => Outcome::Failed {
+            step,
+            reason,
+            summary: run.summary,
+        },
+        Err(Stop::Cancelled) => Outcome::Cancelled { step },
     }
-    Ok(run.summary)
 }
 
 struct Run<'a> {
@@ -206,8 +282,10 @@ struct Run<'a> {
     remote: &'a mut dyn RemoteWp,
     observer: &'a mut dyn RunObserver,
     cancel: &'a AtomicBool,
+    /// The Step being performed, or about to start when a cancel stops it.
     current: Step,
     summary: RunSummary,
+    warnings: Vec<String>,
 }
 
 /// A Step that runs a plugin's command only when the Site enables it and the
@@ -226,16 +304,27 @@ struct OptionalAction {
 }
 
 impl Run<'_> {
-    fn step(&mut self, step: Step) -> Result<(), String> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED.into());
-        }
+    fn step(&mut self, step: Step) -> Result<(), Stop> {
         self.current = step;
+        self.check_cancel()?;
         self.observer.step(step.label());
         Ok(())
     }
 
-    fn perform(&mut self, step: Step) -> Result<(), String> {
+    fn check_cancel(&self) -> Result<(), Stop> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Log a Warning and keep it for the Outcome of the run.
+    fn warn(&mut self, warning: &str) {
+        self.observer.log(LogLevel::Warning, warning);
+        self.warnings.push(warning.to_string());
+    }
+
+    fn perform(&mut self, step: Step) -> Result<(), Stop> {
         let site = self.site;
         match step {
             Step::CheckSsh => self.connect(),
@@ -264,20 +353,20 @@ impl Run<'_> {
                     // Updating a Site without a fresh Backup risks an unrecoverable Site.
                     Err(failure) => {
                         self.observer.log(LogLevel::Error, &failure);
-                        return Err(failure);
+                        return Err(Stop::Failed(failure));
                     }
                 };
                 Ok(())
             }
-            Step::UpdateCore => self.update(step.label(), "core update"),
+            Step::UpdateCore => Ok(self.update(step.label(), "core update")),
             Step::UpdatePlugins => self.update_plugins(),
-            Step::UpdateThemes => self.update(step.label(), "theme update --all"),
-            Step::UpdateCoreTranslations => self.update(step.label(), "language core update"),
+            Step::UpdateThemes => Ok(self.update(step.label(), "theme update --all")),
+            Step::UpdateCoreTranslations => Ok(self.update(step.label(), "language core update")),
             Step::UpdatePluginTranslations => {
-                self.update(step.label(), "language plugin update --all")
+                Ok(self.update(step.label(), "language plugin update --all"))
             }
             Step::UpdateThemeTranslations => {
-                self.update(step.label(), "language theme update --all")
+                Ok(self.update(step.label(), "language theme update --all"))
             }
             Step::DetectFailures => {
                 self.detect_failures();
@@ -297,7 +386,7 @@ impl Run<'_> {
                 self.summary.cache_status = match cache {
                     Ok(status) => status.into(),
                     Err(failure) => {
-                        self.observer.log(LogLevel::Warning, &failure);
+                        self.warn(&failure);
                         "FAILED".into()
                     }
                 };
@@ -325,31 +414,30 @@ impl Run<'_> {
         true
     }
 
-
-    fn connect(&mut self) -> Result<(), String> {
+    fn connect(&mut self) -> Result<(), Stop> {
         let site = self.site;
         let msg = format!("Connexion à {}@{}:{}", site.user, site.host, site.port);
         self.observer.log(LogLevel::Info, &msg);
         if let Err(e) = self.remote.connect() {
             self.observer.log(LogLevel::Error, &format!("Échec de connexion SSH : {}", e));
-            return Err(e);
+            return Err(Stop::Failed(e));
         }
         self.observer.log(LogLevel::Success, "Connexion SSH OK");
         Ok(())
     }
 
-    fn check_wordpress(&mut self) -> Result<(), String> {
+    fn check_wordpress(&mut self) -> Result<(), Stop> {
         let out = match self.remote.wp("core version") {
             Ok(out) => out,
             Err(e) => {
                 self.observer.log(LogLevel::Error, &format!("Erreur WP-CLI : {}", e));
-                return Err(e);
+                return Err(Stop::Failed(e));
             }
         };
         if out.code != 0 {
             let msg = format!("WP-CLI inaccessible ou WordPress absent (code {})", out.code);
             self.observer.log(LogLevel::Error, &msg);
-            return Err(msg);
+            return Err(Stop::Failed(msg));
         }
         let version = last_line(&out.stdout, "?");
         self.observer
@@ -367,12 +455,12 @@ impl Run<'_> {
         })
     }
 
-    /// An update whose failure is logged as a warning, and the run goes on.
-    fn update(&mut self, label: &str, subcommand: &str) -> Result<(), String> {
+    /// An update whose failure is logged, and the run goes on. What stays
+    /// un-updated becomes a Warning at the failure detection Step.
+    fn update(&mut self, label: &str, subcommand: &str) {
         if self.may_write(subcommand) {
             self.send_update(label, subcommand);
         }
-        Ok(())
     }
 
     fn send_update(&mut self, label: &str, subcommand: &str) {
@@ -394,7 +482,7 @@ impl Run<'_> {
     /// One `plugin update` per plugin, so one failing plugin does not stop
     /// the others. A cancel takes effect before the next plugin; plugins
     /// already updated stay updated.
-    fn update_plugins(&mut self) -> Result<(), String> {
+    fn update_plugins(&mut self) -> Result<(), Stop> {
         let plugins = match self.remote.wp("plugin list --update=available --field=name") {
             Ok(out) => names(&out.stdout),
             Err(e) => {
@@ -413,10 +501,8 @@ impl Run<'_> {
             );
         }
         for plugin in plugins {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(CANCELLED.into());
-            }
-            self.update(&format!("Plugin {}", plugin), &format!("plugin update {}", plugin))?;
+            self.check_cancel()?;
+            self.update(&format!("Plugin {}", plugin), &format!("plugin update {}", plugin));
         }
         Ok(())
     }
@@ -441,7 +527,7 @@ impl Run<'_> {
             warnings.push(format!("Thèmes non mis à jour : {}", themes.join(", ")));
         }
         for warning in warnings {
-            self.observer.log(LogLevel::Warning, &warning);
+            self.warn(&warning);
         }
     }
 
@@ -456,7 +542,7 @@ impl Run<'_> {
             .map(|out| out.code == 0)
             .unwrap_or(false);
         if !installed {
-            self.observer.log(LogLevel::Warning, action.missing);
+            self.warn(action.missing);
             return Ok("SKIPPED (plugin manquant)");
         }
         if !self.may_write(action.subcommand) {
@@ -557,6 +643,20 @@ mod tests {
         }
     }
 
+    fn succeeded(outcome: Outcome) -> (RunSummary, Vec<String>) {
+        match outcome {
+            Outcome::Succeeded { summary, warnings } => (summary, warnings),
+            other => panic!("the run should succeed: {other:?}"),
+        }
+    }
+
+    fn failed(outcome: Outcome) -> (String, String) {
+        match outcome {
+            Outcome::Failed { step, reason, .. } => (step, reason),
+            other => panic!("the run should fail: {other:?}"),
+        }
+    }
+
     fn site(backup: bool, cache: bool) -> SiteInfo {
         SiteInfo {
             id: "client-a".into(),
@@ -615,10 +715,11 @@ mod tests {
         let mut remote = healthy_site();
         let mut observer = RecordingObserver::default();
 
-        let summary = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
-            .expect("the run should succeed");
+        let (summary, warnings) =
+            succeeded(execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false)));
 
         assert_eq!(observer.steps, STEPS);
+        assert!(warnings.is_empty(), "no Warning on a healthy Site: {warnings:?}");
         assert_eq!(
             summary,
             RunSummary {
@@ -651,14 +752,14 @@ mod tests {
     #[test]
     fn disabled_backup_and_cache_are_skipped() {
         let mut remote = healthy_site();
-        let summary = execute(
+        let (summary, warnings) = succeeded(execute(
             &site(false, false),
             &mut remote,
             &mut RecordingObserver::default(),
             &AtomicBool::new(false),
-        )
-        .unwrap();
+        ));
 
+        assert!(warnings.is_empty(), "a disabled Step is no Warning: {warnings:?}");
         assert_eq!(summary.backup_status, "SKIPPED");
         assert_eq!(summary.cache_status, "SKIPPED");
         assert!(!remote.calls.iter().any(|c| c == "updraftplus backup"));
@@ -666,20 +767,23 @@ mod tests {
     }
 
     #[test]
-    fn plugin_still_outdated_after_updates_is_a_failure() {
+    fn plugin_still_outdated_after_updates_is_a_warning_of_a_succeeded_run() {
         let mut remote = ScriptedWp::default()
             .answer("plugin list --update=available --field=name", "akismet\n", 0)
             .answer("plugin update akismet", "Error: could not update", 1);
 
-        let summary = execute(
+        let outcome = execute(
             &site(false, false),
             &mut remote,
             &mut RecordingObserver::default(),
             &AtomicBool::new(false),
-        )
-        .unwrap();
+        );
 
+        let Outcome::Succeeded { summary, warnings } = outcome else {
+            panic!("an un-updated plugin does not fail the run: {outcome:?}");
+        };
         assert_eq!(summary.plugin_failures, vec!["akismet".to_string()]);
+        assert_eq!(warnings, ["Plugins non mis à jour : akismet"]);
     }
 
     #[test]
@@ -690,9 +794,10 @@ mod tests {
         };
         let mut observer = RecordingObserver::default();
 
-        let err = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
-            .unwrap_err();
+        let (step, err) =
+            failed(execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false)));
 
+        assert_eq!(step, "Vérification de la connexion SSH");
         assert!(err.contains("Échec du handshake SSH"));
         assert_eq!(observer.steps, ["Vérification de la connexion SSH"]);
         assert!(observer
@@ -707,9 +812,10 @@ mod tests {
         let mut remote = ScriptedWp::default().answer("core version", "wp: command not found", 127);
         let mut observer = RecordingObserver::default();
 
-        let err = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
-            .unwrap_err();
+        let (step, err) =
+            failed(execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false)));
 
+        assert_eq!(step, "Vérification de WordPress et WP-CLI");
         assert!(err.contains("code 127"));
         assert_eq!(observer.steps.last().unwrap(), "Vérification de WordPress et WP-CLI");
     }
@@ -728,9 +834,13 @@ mod tests {
         remote.answers.get_mut("updraftplus backup").unwrap().pop_front();
         let mut observer = RecordingObserver::default();
 
-        let err = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
-            .unwrap_err();
+        let outcome = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false));
 
+        let Outcome::Failed { step, reason: err, summary } = outcome else {
+            panic!("a failed Backup fails the run: {outcome:?}");
+        };
+        assert_eq!(step, "Sauvegarde UpdraftPlus");
+        assert_eq!(summary.wp_version_before, "6.4.0", "the partial summary keeps BEFORE");
         assert!(err.contains("disk full"), "the error says why: {err}");
         assert_eq!(observer.steps.last().unwrap(), "Sauvegarde UpdraftPlus");
         assert!(observer
@@ -745,9 +855,10 @@ mod tests {
         let mut remote = healthy_site().answer("plugin is-installed updraftplus", "", 1);
         let mut observer = RecordingObserver::default();
 
-        let summary = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
-            .expect("a missing UpdraftPlus does not stop the run");
+        let (summary, warnings) =
+            succeeded(execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false)));
 
+        assert_eq!(warnings, ["UpdraftPlus non installé, sauvegarde ignorée"]);
         assert_eq!(summary.backup_status, "SKIPPED (plugin manquant)");
         assert!(observer
             .logs
@@ -762,10 +873,12 @@ mod tests {
         let mut remote = healthy_site();
         let mut observer = RecordingObserver::default();
 
-        let err = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(true))
-            .unwrap_err();
+        let outcome = execute(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(true));
 
-        assert_eq!(err, CANCELLED);
+        assert_eq!(
+            outcome,
+            Outcome::Cancelled { step: "Vérification de la connexion SSH".into() }
+        );
         assert!(observer.steps.is_empty());
         assert!(remote.calls.is_empty());
     }
@@ -782,9 +895,9 @@ mod tests {
         remote.cancel_on = Some(("plugin update jetpack".into(), cancel.clone()));
         let mut observer = RecordingObserver::default();
 
-        let err = execute(&site(true, true), &mut remote, &mut observer, &cancel).unwrap_err();
+        let outcome = execute(&site(true, true), &mut remote, &mut observer, &cancel);
 
-        assert_eq!(err, CANCELLED);
+        assert_eq!(outcome, Outcome::Cancelled { step: "Mise à jour des plugins".into() });
         assert!(remote.calls.iter().any(|c| c == "plugin update akismet"));
         assert!(!remote.calls.iter().any(|c| c == "plugin update woocommerce"));
         // Already updated plugins stay updated: nothing is sent after the cancel.
@@ -809,8 +922,7 @@ mod tests {
         let mut remote = healthy_site();
         let mut observer = RecordingObserver::default();
 
-        dry_run(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false))
-            .expect("the Dry run should succeed");
+        succeeded(dry_run(&site(true, true), &mut remote, &mut observer, &AtomicBool::new(false)));
 
         for read in [
             "core version",
@@ -836,9 +948,9 @@ mod tests {
     #[test]
     fn dry_run_goes_through_the_live_plan_up_to_the_cache_purge() {
         let mut live = RecordingObserver::default();
-        execute(&site(true, true), &mut healthy_site(), &mut live, &AtomicBool::new(false)).unwrap();
+        succeeded(execute(&site(true, true), &mut healthy_site(), &mut live, &AtomicBool::new(false)));
         let mut dry = RecordingObserver::default();
-        dry_run(&site(true, true), &mut healthy_site(), &mut dry, &AtomicBool::new(false)).unwrap();
+        succeeded(dry_run(&site(true, true), &mut healthy_site(), &mut dry, &AtomicBool::new(false)));
 
         let live_only = ["Détection des mises à jour échouées", "Collecte de l'état final (AFTER)"];
         let expected: Vec<&str> = STEPS.into_iter().filter(|s| !live_only.contains(s)).collect();
@@ -855,9 +967,60 @@ mod tests {
         remote.cancel_on = Some(("plugin is-installed updraftplus".into(), cancel.clone()));
         let mut observer = RecordingObserver::default();
 
-        let err = dry_run(&site(true, true), &mut remote, &mut observer, &cancel).unwrap_err();
+        let outcome = dry_run(&site(true, true), &mut remote, &mut observer, &cancel);
 
-        assert_eq!(err, CANCELLED);
+        assert_eq!(outcome, Outcome::Cancelled { step: "Mise à jour du cœur WordPress".into() });
         assert_eq!(observer.steps.last().unwrap(), "Sauvegarde UpdraftPlus");
+    }
+
+    #[test]
+    fn failed_cache_purge_is_a_warning_of_a_succeeded_run() {
+        let mut remote = healthy_site().answer("rocket clean --confirm", "Error: locked", 1);
+        remote.answers.get_mut("rocket clean --confirm").unwrap().pop_front();
+
+        let (summary, warnings) = succeeded(execute(
+            &site(true, true),
+            &mut remote,
+            &mut RecordingObserver::default(),
+            &AtomicBool::new(false),
+        ));
+
+        assert_eq!(summary.cache_status, "FAILED");
+        assert_eq!(warnings, ["Purge échouée (code 1) : Error: locked"]);
+    }
+
+    #[test]
+    fn outcome_crosses_the_tauri_seam_tagged_by_kind() {
+        let cancelled = Outcome::<RunSummary>::Cancelled { step: "Mise à jour des plugins".into() };
+        assert_eq!(
+            serde_json::to_value(&cancelled).unwrap(),
+            serde_json::json!({ "kind": "cancelled", "step": "Mise à jour des plugins" })
+        );
+        let succeeded = Outcome::Succeeded { summary: 1, warnings: vec!["w".into()] };
+        assert_eq!(
+            serde_json::to_value(&succeeded).unwrap(),
+            serde_json::json!({ "kind": "succeeded", "summary": 1, "warnings": ["w"] })
+        );
+    }
+
+    #[test]
+    fn each_outcome_has_its_notification() {
+        let title = |outcome: Outcome| outcome.notification("Studio Exemple").0;
+        let mut failing = healthy_site().answer("updraftplus backup", "Error: disk full", 1);
+        failing.answers.get_mut("updraftplus backup").unwrap().pop_front();
+        let run = |remote: &mut ScriptedWp, cancel: bool| {
+            execute(&site(true, true), remote, &mut RecordingObserver::default(), &AtomicBool::new(cancel))
+        };
+
+        assert_eq!(title(run(&mut healthy_site(), false)), "WP Maint — Succès");
+        assert_eq!(
+            title(run(&mut healthy_site().answer("plugin is-installed wp-rocket", "", 1), false)),
+            "WP Maint — Succès avec avertissements"
+        );
+        assert_eq!(
+            title(run(&mut failing, false)),
+            "WP Maint — Échec à l'étape Sauvegarde UpdraftPlus"
+        );
+        assert_eq!(title(run(&mut healthy_site(), true)), "WP Maint — Annulée");
     }
 }

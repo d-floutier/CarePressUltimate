@@ -83,8 +83,11 @@
   background: #1976d2;
   animation: pulse 1.2s ease-in-out infinite;
 }
-.status-dot--success {
+.status-dot--succeeded {
   background: #2e7d32;
+}
+.status-dot--warnings {
+  background: #f9a825;
 }
 .status-dot--failed {
   background: #c62828;
@@ -152,10 +155,16 @@
   border: 1px solid #ffc107;
 }
 
-.success-badge {
+.succeeded-badge {
   background: #e8f5e9;
   color: #2e7d32;
   border: 1px solid #81c784;
+}
+
+.warnings-badge {
+  background: #fff8e1;
+  color: #8d6e00;
+  border: 1px solid #ffd54f;
 }
 
 .failed-badge {
@@ -214,8 +223,12 @@
   transition: width 0.4s ease;
 }
 
-.progress-bar-fill--success {
+.progress-bar-fill--succeeded {
   background: #2e7d32;
+}
+
+.progress-bar-fill--warnings {
+  background: #f9a825;
 }
 
 .progress-bar-fill--failed {
@@ -244,10 +257,22 @@
   border-bottom: 1px solid transparent;
 }
 
-.result-banner--success {
+.result-banner--succeeded {
   background: #e8f5e9;
   color: #2e7d32;
   border-bottom-color: #a5d6a7;
+}
+
+.result-banner--warnings {
+  background: #fff8e1;
+  color: #8d6e00;
+  border-bottom-color: #ffe082;
+}
+
+.result-banner-warnings {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  font-weight: 400;
 }
 
 .result-banner--failed {
@@ -423,10 +448,16 @@
     color: #ccc;
   }
 
-  .result-banner--success {
+  .result-banner--succeeded {
     background: #1b3a1e;
     color: #81c784;
     border-bottom-color: #2e7d32;
+  }
+
+  .result-banner--warnings {
+    background: #3a3214;
+    color: #ffd54f;
+    border-bottom-color: #8d6e00;
   }
 
   .result-banner--failed {

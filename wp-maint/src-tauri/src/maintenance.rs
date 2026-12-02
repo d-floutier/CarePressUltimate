@@ -9,7 +9,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
-use crate::run::{self, Mode, RunObserver, RunSummary};
+use crate::run::{self, Mode, Outcome, RunObserver, RunSummary};
 use crate::sites::{wp_maint_base_dir, SiteInfo};
 use crate::ssh::SshWp;
 
@@ -39,7 +39,6 @@ pub struct LogEvent {
 pub struct MaintenanceResult {
     pub site_id: String,
     pub timestamp: String,
-    pub success: bool,
     pub backup_status: String,
     pub cache_status: String,
     pub wp_version_before: String,
@@ -75,7 +74,7 @@ fn run_history_path() -> PathBuf {
 fn save_run_record_at(
     path: &std::path::Path,
     site_id: &str,
-    result: &MaintenanceResult,
+    record: RunRecord,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -89,13 +88,7 @@ fn save_run_record_at(
         HashMap::new()
     };
 
-    history.insert(
-        site_id.to_string(),
-        RunRecord {
-            timestamp: result.timestamp.clone(),
-            success: result.success,
-        },
-    );
+    history.insert(site_id.to_string(), record);
 
     let json = serde_json::to_string_pretty(&history)
         .map_err(|e| format!("Erreur de sérialisation : {}", e))?;
@@ -113,8 +106,8 @@ fn list_run_history_from(path: &std::path::Path) -> Result<HashMap<String, RunRe
         .map_err(|e| format!("Impossible de parser run_history.json : {}", e))
 }
 
-pub fn save_run_record(site_id: &str, result: &MaintenanceResult) -> Result<(), String> {
-    save_run_record_at(&run_history_path(), site_id, result)
+pub fn save_run_record(site_id: &str, record: RunRecord) -> Result<(), String> {
+    save_run_record_at(&run_history_path(), site_id, record)
 }
 
 pub fn list_run_history() -> Result<HashMap<String, RunRecord>, String> {
@@ -553,7 +546,7 @@ pub fn dry_run_sync(
     site: SiteInfo,
     on_event: Channel<LogEvent>,
     cancel_flag: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Outcome {
     let mut progress = ChannelLog {
         on_event,
         log_file: None,
@@ -565,19 +558,23 @@ pub fn dry_run_sync(
         &format!("Démarrage du dry run pour {} ({})", site.name, site.id),
     );
     let mut remote = SshWp::new(site.clone());
-    run::dry_run(&site, &mut remote, &mut progress, &cancel_flag)?;
-    progress.log(
-        LogLevel::Success,
-        &format!("Dry run de {} terminé : aucune écriture envoyée.", site.name),
-    );
-    Ok(())
+    let outcome = run::dry_run(&site, &mut remote, &mut progress, &cancel_flag);
+    if let Outcome::Succeeded { .. } = outcome {
+        progress.log(
+            LogLevel::Success,
+            &format!("Dry run de {} terminé : aucune écriture envoyée.", site.name),
+        );
+    }
+    outcome
 }
 
+/// Run a Maintenance run of `site`: the remote Steps, then the Report and the
+/// Mail draft. `Err` only when the run cannot start (folders, log file).
 pub fn run_maintenance_sync(
     site: SiteInfo,
     on_event: Channel<LogEvent>,
     cancel_flag: Arc<AtomicBool>,
-) -> Result<MaintenanceResult, String> {
+) -> Result<Outcome<MaintenanceResult>, String> {
     let base_dir = wp_maint_base_dir();
     let log_dir = base_dir.join("logs");
     let report_dir = base_dir.join("reports");
@@ -610,7 +607,13 @@ pub fn run_maintenance_sync(
     );
 
     let mut remote = SshWp::new(site.clone());
-    let summary = run::execute(&site, &mut remote, &mut progress, &cancel_flag)?;
+    let (summary, warnings) = match run::execute(&site, &mut remote, &mut progress, &cancel_flag) {
+        Outcome::Succeeded { summary, warnings } => (summary, warnings),
+        Outcome::Failed { step, reason, summary } => {
+            return Ok(Outcome::Failed { step, reason, summary })
+        }
+        Outcome::Cancelled { step } => return Ok(Outcome::Cancelled { step }),
+    };
 
     for (kind, json) in [
         ("plugins_before", &summary.plugins_before_json),
@@ -622,53 +625,60 @@ pub fn run_maintenance_sync(
         fs::write(&path, json).ok();
     }
 
-    check_cancel(&cancel_flag)?;
-    progress.step(REPORT_STEP);
-    let report_html = generate_report_html(&site, &timestamp_human, &summary);
-    fs::write(&report_path, &report_html)
-        .map_err(|e| format!("Impossible d'écrire le rapport HTML : {}", e))?;
-    progress.log(
-        LogLevel::Success,
-        &format!("Rapport HTML généré : {}", report_path.display()),
-    );
-
-    check_cancel(&cancel_flag)?;
-    progress.step(MAIL_DRAFT_STEP);
-    let email_text = generate_email_text(&site, &timestamp_human, &summary);
-    fs::write(&mail_path, &email_text)
-        .map_err(|e| format!("Impossible d'écrire le brouillon email : {}", e))?;
-    progress.log(
-        LogLevel::Success,
-        &format!("Brouillon email généré : {}", mail_path.display()),
-    );
-
-    progress.log(
-        LogLevel::Success,
-        &format!("Maintenance de {} terminée avec succès !", site.name),
-    );
-
-    Ok(MaintenanceResult {
-        site_id: site.id.clone(),
-        timestamp,
-        success: true,
-        backup_status: summary.backup_status,
-        cache_status: summary.cache_status,
-        wp_version_before: summary.wp_version_before,
-        wp_version_after: summary.wp_version_after,
-        plugin_failures: summary.plugin_failures,
-        theme_failures: summary.theme_failures,
-        log_path: log_path.to_string_lossy().to_string(),
-        report_path: report_path.to_string_lossy().to_string(),
-        mail_path: mail_path.to_string_lossy().to_string(),
-    })
-}
-
-fn check_cancel(cancel_flag: &AtomicBool) -> Result<(), String> {
-    if cancel_flag.load(Ordering::Relaxed) {
-        Err(run::CANCELLED.into())
-    } else {
-        Ok(())
+    // The local Steps end the run like the remote ones: cancelled before they
+    // start, failed when their file cannot be written.
+    let local_steps = [
+        (
+            REPORT_STEP,
+            &report_path,
+            generate_report_html(&site, &timestamp_human, &summary),
+            "le rapport HTML",
+            "Rapport HTML généré",
+        ),
+        (
+            MAIL_DRAFT_STEP,
+            &mail_path,
+            generate_email_text(&site, &timestamp_human, &summary),
+            "le brouillon email",
+            "Brouillon email généré",
+        ),
+    ];
+    for (step, path, content, what, done) in local_steps {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Ok(Outcome::Cancelled { step: step.into() });
+        }
+        progress.step(step);
+        if let Err(e) = fs::write(path, content) {
+            let reason = format!("Impossible d'écrire {} : {}", what, e);
+            progress.log(LogLevel::Error, &reason);
+            return Ok(Outcome::Failed { step: step.into(), reason, summary });
+        }
+        progress.log(LogLevel::Success, &format!("{} : {}", done, path.display()));
     }
+
+    let ending = if warnings.is_empty() {
+        "terminée avec succès !".to_string()
+    } else {
+        format!("terminée avec {} avertissement(s).", warnings.len())
+    };
+    progress.log(LogLevel::Success, &format!("Maintenance de {} {}", site.name, ending));
+
+    Ok(Outcome::Succeeded {
+        summary: MaintenanceResult {
+            site_id: site.id.clone(),
+            timestamp,
+            backup_status: summary.backup_status,
+            cache_status: summary.cache_status,
+            wp_version_before: summary.wp_version_before,
+            wp_version_after: summary.wp_version_after,
+            plugin_failures: summary.plugin_failures,
+            theme_failures: summary.theme_failures,
+            log_path: log_path.to_string_lossy().to_string(),
+            report_path: report_path.to_string_lossy().to_string(),
+            mail_path: mail_path.to_string_lossy().to_string(),
+        },
+        warnings,
+    })
 }
 
 // ─────────────────────────────────────────────
@@ -741,22 +751,12 @@ mod tests {
         std::fs::create_dir_all(&tmpdir).unwrap();
         let history_path = tmpdir.join("run_history.json");
 
-        let result = MaintenanceResult {
-            site_id: "test-site".into(),
+        let record = RunRecord {
             timestamp: "2026-04-15_10-00-00".into(),
             success: true,
-            backup_status: "OK".into(),
-            cache_status: "SKIPPED".into(),
-            wp_version_before: "6.4.0".into(),
-            wp_version_after: "6.5.0".into(),
-            plugin_failures: vec![],
-            theme_failures: vec![],
-            log_path: "/tmp/test.log".into(),
-            report_path: "/tmp/test.html".into(),
-            mail_path: "/tmp/test.txt".into(),
         };
 
-        save_run_record_at(&history_path, "test-site", &result).expect("save should succeed");
+        save_run_record_at(&history_path, "test-site", record).expect("save should succeed");
         let history = list_run_history_from(&history_path).expect("read should succeed");
         assert!(history.contains_key("test-site"), "history should contain test-site");
         assert!(history["test-site"].success);
