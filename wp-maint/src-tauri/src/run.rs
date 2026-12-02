@@ -51,7 +51,8 @@ pub const CANCELLED: &str = "Maintenance annulée par l'utilisateur.";
 /// Run the remote Steps of a maintenance on `site`, in order.
 ///
 /// Stops with `Err` when a fatal Step fails (connection, WP-CLI check,
-/// BEFORE/AFTER state, an enabled Backup) or when `cancel` is set before a Step starts.
+/// BEFORE/AFTER state, an enabled Backup) or when `cancel` is set before a Step
+/// starts or before the next plugin update.
 pub fn execute(
     site: &SiteInfo,
     remote: &mut dyn RemoteWp,
@@ -97,7 +98,7 @@ pub fn execute(
     run.update("Mise à jour du cœur WordPress", "core update");
 
     run.step("Mise à jour des plugins")?;
-    run.update_plugins();
+    run.update_plugins()?;
 
     for (label, subcommand) in [
         ("Mise à jour des thèmes", "theme update --all"),
@@ -231,8 +232,9 @@ impl Run<'_> {
     }
 
     /// One `plugin update` per plugin, so one failing plugin does not stop
-    /// the others.
-    fn update_plugins(&mut self) {
+    /// the others. A cancel takes effect before the next plugin; plugins
+    /// already updated stay updated.
+    fn update_plugins(&mut self) -> Result<(), String> {
         let plugins = match self.remote.wp("plugin list --update=available --field=name") {
             Ok(out) => names(&out.stdout),
             Err(e) => {
@@ -241,7 +243,7 @@ impl Run<'_> {
                     e
                 );
                 self.observer.log(LogLevel::Warning, &msg);
-                return;
+                return Ok(());
             }
         };
         if plugins.is_empty() {
@@ -251,8 +253,12 @@ impl Run<'_> {
             );
         }
         for plugin in plugins {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
             self.update(&format!("Plugin {}", plugin), &format!("plugin update {}", plugin));
         }
+        Ok(())
     }
 
     fn detect_failures(&mut self) {
@@ -324,6 +330,7 @@ fn names(output: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
 
     /// A remote that answers from a script. A subcommand with several queued
     /// answers gives them in order and repeats the last one; an unscripted
@@ -333,6 +340,9 @@ mod tests {
         connect_error: Option<String>,
         answers: HashMap<String, VecDeque<(String, i32)>>,
         calls: Vec<String>,
+        /// Sets the flag once this subcommand is sent, as a user clicking
+        /// Cancel while it runs.
+        cancel_on: Option<(String, Arc<AtomicBool>)>,
     }
 
     impl ScriptedWp {
@@ -355,6 +365,11 @@ mod tests {
 
         fn wp(&mut self, subcommand: &str) -> Result<WpOutput, String> {
             self.calls.push(subcommand.to_string());
+            if let Some((trigger, cancel)) = &self.cancel_on {
+                if trigger == subcommand {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
             let (stdout, code) = match self.answers.get_mut(subcommand) {
                 Some(queue) if queue.len() > 1 => queue.pop_front().unwrap(),
                 Some(queue) => queue.front().cloned().unwrap_or_default(),
@@ -590,5 +605,27 @@ mod tests {
         assert_eq!(err, CANCELLED);
         assert!(observer.steps.is_empty());
         assert!(remote.calls.is_empty());
+    }
+
+    #[test]
+    fn cancel_during_the_plugin_loop_stops_before_the_next_plugin_update() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut remote = healthy_site();
+        // Three plugins to update instead of healthy_site's one.
+        remote.answers.insert(
+            "plugin list --update=available --field=name".into(),
+            VecDeque::from([("akismet\njetpack\nwoocommerce\n".into(), 0)]),
+        );
+        remote.cancel_on = Some(("plugin update jetpack".into(), cancel.clone()));
+        let mut observer = RecordingObserver::default();
+
+        let err = execute(&site(true, true), &mut remote, &mut observer, &cancel).unwrap_err();
+
+        assert_eq!(err, CANCELLED);
+        assert!(remote.calls.iter().any(|c| c == "plugin update akismet"));
+        assert!(!remote.calls.iter().any(|c| c == "plugin update woocommerce"));
+        // Already updated plugins stay updated: nothing is sent after the cancel.
+        assert_eq!(remote.calls.last().unwrap(), "plugin update jetpack");
+        assert_eq!(observer.steps.last().unwrap(), "Mise à jour des plugins");
     }
 }
