@@ -1,0 +1,88 @@
+/* ── Design tokens ─────────────────────────────────── */
+:root {
+  --bg-primary:   #f5f5f5;
+  --bg-secondary: #ffffff;
+  --bg-tertiary:  #ebebeb;
+  --border:       #e0e0e0;
+  --accent:       #007aff;
+  --accent-hover: #005ec4;
+  --text-primary:   #1a1a1a;
+  --text-secondary: #555555;
+  --text-muted:     #999999;
+
+  /* Sidebar */
+  --sidebar-bg:     #f0f0f0;
+  --sidebar-border: #d0d0d0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-primary:   #1e1e1e;
+    --bg-secondary: #2a2a2a;
+    --bg-tertiary:  #252525;
+    --border:       #3a3a3a;
+    --accent:       #0a84ff;
+    --accent-hover: #409cff;
+    --text-primary:   #f0f0f0;
+    --text-secondary: #999999;
+    --text-muted:     #555555;
+
+    /* Sidebar */
+    --sidebar-bg:     #252525;
+    --sidebar-border: #383838;
+  }
+}
+
+/* ── Reset ──────────────────────────────────────────── */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue",
+    Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+.app-layout {
+  display: flex;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+.app-main {
+  flex: 1;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-primary);
+}
+
+.app-drag-region {
+  position: absolute;
+  top: 0;
+  left: 200px; /* starts after the sidebar */
+  right: 0;
+  height: 28px;
+  -webkit-app-region: drag;
+  app-region: drag;
+  z-index: 9999;
+}

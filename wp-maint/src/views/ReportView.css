@@ -1,0 +1,106 @@
+.report-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-primary, #f5f5f5);
+}
+
+/* ── Toolbar ── */
+.report-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--bg-secondary, #ffffff);
+  border-bottom: 1px solid var(--border, #e0e0e0);
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.report-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.report-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.report-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #555);
+  white-space: nowrap;
+}
+
+.report-select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border, #ccc);
+  border-radius: 6px;
+  background: var(--bg-primary, #fff);
+  font-size: 13px;
+  color: var(--text-primary, #222);
+  cursor: pointer;
+  max-width: 260px;
+}
+
+.report-select:focus {
+  outline: none;
+  border-color: var(--accent, #007aff);
+}
+
+/* ── Empty state ── */
+.report-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary, #777);
+  font-size: 14px;
+}
+
+/* ── Report iframe ── */
+.report-frame {
+  flex: 1;
+  border: none;
+  background: #fff;
+}
+
+/* ── Dark mode ── */
+@media (prefers-color-scheme: dark) {
+  .report-view {
+    background: var(--bg-primary);
+  }
+
+  .report-toolbar {
+    background: var(--bg-secondary);
+    border-bottom-color: var(--border);
+  }
+
+  .report-label {
+    color: var(--text-secondary);
+  }
+
+  .report-select {
+    background: var(--bg-secondary);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .report-empty {
+    color: var(--text-muted);
+  }
+
+  .report-frame {
+    background: var(--bg-secondary);
+    /* Reports are HTML documents — keep white so HTML content is readable */
+    color-scheme: light;
+  }
+}

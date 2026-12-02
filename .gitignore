@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# logs
+logs/
+*.log
+
+# env
+.env
+
+# node (si frontend plus tard)
+node_modules/
+
+# Rust (si Tauri)
+target/
+
+# reports générés
+reports/
+mails/
+
+# ssh temp
+*.sock
+
+
+# configuration réelle des sites (données clients) : voir config/sites.conf.example
+config/sites.conf
+config/run_history.json
